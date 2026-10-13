@@ -36,7 +36,8 @@ export interface Dataset {
   /** Zero-pad width for numbers (0 = none) */
   numberPad: number;
   status: DatasetStatus;
-  createdBy: string;
+  /** null once the creating account is deleted (datasets.created_by is ON DELETE SET NULL) */
+  createdBy: string | null;
   createdAt: ISODateString;
   lastExportedAt: ISODateString | null;
 }

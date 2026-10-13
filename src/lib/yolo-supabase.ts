@@ -44,7 +44,7 @@ async function createSupabaseExportBackend(): Promise<ExportBackend> {
       const out: ImageRecord[] = [];
       for (let from = 0; ; from += PAGE) {
         const { data, error } = await supabase
-          .from("images").select("*").eq("dataset_id", datasetId).order("number").range(from, from + PAGE - 1);
+          .from("images").select("*").eq("dataset_id", datasetId).order("number").order("id").range(from, from + PAGE - 1);
         if (error) throw new Error(error.message);
         for (const r of data) {
           out.push({
