@@ -100,7 +100,7 @@ export async function* zipChunks(
   const records: CentralRecord[] = [];
   let offset = 0;
   for await (const entry of entries) {
-    if (entry.path.startsWith("/") || entry.path.includes("..")) {
+    if (entry.path.startsWith("/") || entry.path.split("/").includes("..")) {
       throw new Error(`Invalid zip path: ${entry.path}`);
     }
     const data = typeof entry.data === "function" ? await entry.data() : entry.data;

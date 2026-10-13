@@ -99,14 +99,11 @@ export function decodeYolov8(data: Float32Array, opts: DecodeOptions): Detection
     const h = data[3 * n + i] / scale;
     const x = Math.max(0, cx - w / 2);
     const y = Math.max(0, cy - h / 2);
-    out.push({
-      classIndex: best,
-      score,
-      x,
-      y,
-      w: Math.min(opts.srcW, cx + w / 2) - x,
-      h: Math.min(opts.srcH, cy + h / 2) - y,
-    });
+    const bw = Math.min(opts.srcW, cx + w / 2) - x;
+    const bh = Math.min(opts.srcH, cy + h / 2) - y;
+    // Box lying entirely in the letterbox padding has no visible area; drop it.
+    if (bw <= 0 || bh <= 0) continue;
+    out.push({ classIndex: best, score, x, y, w: bw, h: bh });
   }
   return nms(out, opts.iou ?? 0.45).slice(0, opts.maxDetections ?? 100);
 }

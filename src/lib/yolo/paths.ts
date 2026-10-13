@@ -16,7 +16,7 @@ export function safeFileStem(name: string): string {
     .replace(/^\.+/, "")
     .replace(/[.\s]+$/, "")
     .replace(/\s+/g, "_");
-  if (s.length > 150) s = s.slice(0, 150);
+  if (s.length > 150) s = s.slice(0, 150).replace(/\.+$/, "");
   if (!s) s = "image";
   if (WINDOWS_RESERVED.test(s)) s = `${s}_`;
   return s;
