@@ -185,17 +185,21 @@ export async function startTraining(datasetId: string, epochs: number): Promise<
     await rm(dataDir, { recursive: true, force: true });
     const total = plan.imageCount * 2 + 1; // each image, its label file, and data.yaml
     let prepared = 0;
+    const statusFile = path.join(d, "train-status.json");
+    // stopTraining() writes "stopped" while this loop runs; honour it instead of overwriting it and spawning anyway.
+    const stopRequested = async () => (await readJson<TrainState>(statusFile))?.state === "stopped";
     for await (const entry of plan.entries) {
       const file = path.join(dataDir, entry.path);
       await mkdir(path.dirname(file), { recursive: true });
       await writeFile(file, typeof entry.data === "function" ? await entry.data() : entry.data);
       prepared++;
       if (prepared % 4 === 0 || prepared === total) {
+        if (await stopRequested()) throw new Error("Stopped before training started");
         await writeState(datasetId, { state: "preparing", startedAt, images: plan.imageCount, prepared, total, message: "Downloading your images" });
       }
     }
+    if (await stopRequested()) throw new Error("Stopped before training started");
 
-    const statusFile = path.join(d, "train-status.json");
     const log = createWriteStream(path.join(d, "train.log"), { flags: "w" });
     await new Promise((r) => log.once("open", r));
     const child = spawn(
@@ -214,8 +218,10 @@ export async function startTraining(datasetId: string, epochs: number): Promise<
     child.unref();
     return state;
   } catch (e) {
-    const failed: TrainState = { state: "error", startedAt, message: (e as Error).message };
-    await writeState(datasetId, failed);
+    // Keep the "stopped" state the user asked for rather than reporting it as an error.
+    if ((await readJson<TrainState>(path.join(d, "train-status.json")))?.state !== "stopped") {
+      await writeState(datasetId, { state: "error", startedAt, message: (e as Error).message });
+    }
     throw e;
   }
 }
