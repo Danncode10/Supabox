@@ -312,11 +312,12 @@ export function AnnotatorCanvas(p: Props) {
           draggable={false}
           className="pointer-events-none absolute max-w-none origin-top-left"
           style={{
-            left: rect.ox,
-            top: rect.oy,
+            left: 0,
+            top: 0,
             width: rect.dw,
             height: rect.dh,
-            transform: `translate(${view.tx}px, ${view.ty}px) scale(${view.scale})`,
+            // Matches toScreen(): the image origin is offset by rect.ox/oy, and that offset is scaled too.
+            transform: `translate(${view.tx + rect.ox * view.scale}px, ${view.ty + rect.oy * view.scale}px) scale(${view.scale})`,
           }}
         />
       )}

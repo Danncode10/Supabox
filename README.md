@@ -364,7 +364,7 @@ supabase/migrations/       the whole database in SQL
 - The `images` bucket is private. The app serves images through short-lived signed URLs.
 - `SUPABASE_SERVICE_ROLE_KEY` is used only in server routes and never reaches the browser.
 - Public sign-up is off. Accounts are created by an admin.
-- Local training refuses to run unless the request comes from `localhost` in development.
+- Local training refuses to run unless the request comes from `localhost` and the server runs under `npm run dev` (or `npm run start` with `SUPABOX_LOCAL_TRAINING=1`).
 
 More detail in [`docs/SETUP.md`](docs/SETUP.md).
 

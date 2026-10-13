@@ -76,7 +76,7 @@ export class YoloRunner {
       const input = new this.ort.Tensor("float32", toChw(pixels, this.size), [1, 3, this.size, this.size]);
       const out = await this.session.run({ [this.session.inputNames[0]]: input });
       const t: Tensor = out[this.session.outputNames[0]];
-      const data = (await t.getData()) as Float32Array;
+      const data = (await t.getData(true)) as Float32Array; // release GPU-resident output so each frame doesn't leak
       const detections = decodeYolov8(data, { dims: t.dims, box, srcW, srcH, confidence });
       return { detections, ms: performance.now() - t0, top: topScore(data, t.dims) };
     } finally {

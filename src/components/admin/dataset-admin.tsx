@@ -126,6 +126,8 @@ export function DatasetAdmin({
 
   const handleFiles = useCallback(
     (list: FileList | File[] | null) => {
+      // Dropping on the dropzone stops propagation, so the window drop handler never clears the overlay.
+      setDragging(false);
       const { ok, rejected: bad } = pickImages(list);
       setRejected(bad);
       if (ok.length === 0) return;

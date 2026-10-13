@@ -60,7 +60,11 @@ export function NumberTicker({
       className={cn("inline-block tabular-nums", className)}
       {...props}
     >
-      {format(reduced ? value : startValue)}
+      {format(
+        reduced
+          ? direction === "down" ? startValue : value
+          : direction === "down" ? value : startValue,
+      )}
     </span>
   );
 }
