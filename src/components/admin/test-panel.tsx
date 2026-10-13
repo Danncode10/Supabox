@@ -73,10 +73,7 @@ export function TestPanel({ datasetId, datasetName, doneImages }: { datasetId: s
     setErr(null);
     try {
       const next = await YoloRunner.create(bytes, imgsz ?? 640);
-      setRunner((prev) => {
-        void prev?.dispose();
-        return next;
-      });
+      setRunner(next);
       setSource(src);
       setNames(src.kind === "local" ? src.status.meta?.names ?? null : null);
     } catch (e) {
@@ -89,9 +86,13 @@ export function TestPanel({ datasetId, datasetName, doneImages }: { datasetId: s
   useEffect(() => {
     if (!local?.available || source) return;
     void (async () => {
-      const res = await fetch(`/api/admin/models/${datasetId}?file=1`);
-      if (!res.ok) return setErr("Found a local model but could not read it.");
-      await load(await res.arrayBuffer(), { kind: "local", status: local }, local.meta?.imgsz);
+      try {
+        const res = await fetch(`/api/admin/models/${datasetId}?file=1`);
+        if (!res.ok) return setErr("Found a local model but could not read it.");
+        await load(await res.arrayBuffer(), { kind: "local", status: local }, local.meta?.imgsz);
+      } catch {
+        setErr("Found a local model but could not read it.");
+      }
     })();
   }, [local, source, datasetId, load]);
 
@@ -332,12 +333,17 @@ function CameraTest({
     stream.current = null;
     setOn(false);
   }, []);
+  const unmounted = useRef(false);
 
   const start = useCallback(async (face: "user" | "environment") => {
     setErr(null);
     stream.current?.getTracks().forEach((t) => t.stop());
     try {
       const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: face, width: { ideal: 1280 } }, audio: false });
+      if (unmounted.current) {
+        s.getTracks().forEach((t) => t.stop());
+        return;
+      }
       stream.current = s;
       if (video.current) {
         video.current.srcObject = s;
@@ -357,19 +363,28 @@ function CameraTest({
     }
   }, []);
 
-  useEffect(() => stop, [stop]);
+  useEffect(() => {
+    unmounted.current = false;
+    return () => {
+      unmounted.current = true;
+      stop();
+    };
+  }, [stop]);
 
   // Detection loop: one frame in flight at a time, so slow devices drop frames instead of lagging.
   useEffect(() => {
     if (!on || !runner) return;
     let raf = 0;
+    let alive = true;
     let last = performance.now();
     let fps = 0;
     const tick = async () => {
+      if (!alive) return;
       const v = video.current;
       if (v && v.readyState >= 2 && !runner.running) {
         try {
           const { detections, ms, top } = await runner.detect(v, v.videoWidth, v.videoHeight, confRef.current ?? 0.25);
+          if (!alive) return;
           const now = performance.now();
           fps = fps ? fps * 0.8 + (1000 / (now - last)) * 0.2 : 1000 / (now - last);
           last = now;
@@ -384,7 +399,11 @@ function CameraTest({
       raf = requestAnimationFrame(() => void tick());
     };
     raf = requestAnimationFrame(() => void tick());
-    return () => cancelAnimationFrame(raf);
+    return () => {
+      // A detect() still in flight would otherwise schedule another frame after cleanup.
+      alive = false;
+      cancelAnimationFrame(raf);
+    };
   }, [on, runner, label, confRef, facing]);
 
   return (
