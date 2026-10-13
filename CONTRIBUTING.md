@@ -5,7 +5,7 @@ Thanks for helping out. Bug reports, fixes and ideas are all welcome.
 ## Getting started
 
 1. Fork the repo and clone your fork.
-2. Install dependencies: `npm install`
+2. Install dependencies: `npm install`. Use Node.js 22.6 or newer: the `test:yolo` and `test:detect` scripts rely on `--experimental-strip-types`, which Node 20 does not support.
 3. Copy `.env.example` to `.env.local` and fill in your own Supabase project's values. Never commit `.env.local`.
 4. Apply the database schema: `npm run db:link` then `npm run db:migrate`
 5. Start the app: `npm run dev` and open http://localhost:3000
