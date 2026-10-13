@@ -36,7 +36,8 @@ export default function LoginPage() {
       return;
     }
     const next = new URLSearchParams(location.search).get("next") ?? "/";
-    router.replace(next.startsWith("/") && !next.startsWith("//") ? next : "/");
+    // Browsers read "/\host" as "//host" (protocol-relative), so reject a backslash too.
+    router.replace(next.startsWith("/") && !/^\/[/\\]/.test(next) ? next : "/");
     router.refresh();
   }
 
