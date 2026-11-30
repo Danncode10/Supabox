@@ -8,6 +8,7 @@ import "@/lib/yolo-supabase";
 import { getExportBackend } from "@/lib/yolo/backend";
 import { planExport } from "@/lib/yolo/build";
 import { localPath } from "@/lib/local-paths";
+import { modelDir } from "@/lib/model-dir";
 
 /**
  * One-click local training for the Testing tab. Runs Python on the machine serving the app,
@@ -141,9 +142,7 @@ export async function startSetup(): Promise<void> {
   child.unref();
 }
 
-function dir(datasetId: string) {
-  return localPath("models", datasetId.toLowerCase());
-}
+const dir = modelDir;
 
 export async function trainState(datasetId: string): Promise<TrainState> {
   const d = dir(datasetId);
@@ -204,7 +203,7 @@ export async function startTraining(datasetId: string, epochs: number): Promise<
     await new Promise((r) => log.once("open", r));
     const child = spawn(
       VENV_PY,
-      ["scripts/train_local.py", "--dataset", datasetId, "--data-dir", dataDir, "--status-file", statusFile, "--epochs", String(epochs)],
+      ["scripts/train_local.py", "--dataset", datasetId, "--data-dir", dataDir, "--out-dir", d, "--status-file", statusFile, "--epochs", String(epochs)],
       { cwd: ROOT, detached: true, stdio: ["ignore", log, log], env: { ...process.env, PYTHONUNBUFFERED: "1" } },
     );
     const state: TrainState = { state: "training", epoch: 0, epochs, images: plan.imageCount, startedAt, pid: child.pid, message: "Starting" };

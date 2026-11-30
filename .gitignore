@@ -47,6 +47,10 @@ next-env.d.ts
 # inspirations
 /inspirations
 
+# local mode: datasets, images and models (npm run dev:local)
+/data
+.supabox-folders.json
+
 # local YOLO training runs and models (scripts/train_local.py)
 /models
 

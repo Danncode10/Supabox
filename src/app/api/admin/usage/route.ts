@@ -1,3 +1,6 @@
+import { statfs } from "node:fs/promises";
+import { LOCAL_MODE } from "@/lib/local/mode";
+import { dataRoot } from "@/lib/local/store";
 import { fail, ok, requireAdmin } from "@/lib/supabase/api";
 import { FREE_TIER, type StorageUsage } from "@/lib/types";
 
@@ -16,5 +19,13 @@ export async function GET() {
     imageCount: Number(u.imageCount),
     boxCount: Number(u.boxCount),
   };
+  if (LOCAL_MODE) {
+    // The limit is this computer's free space, not the Supabase free tier.
+    const disk = await statfs(dataRoot()).catch(() => null);
+    const free = disk ? disk.bavail * disk.bsize : FREE_TIER.storageBytes;
+    usage.storageLimitBytes = usage.storageBytes + free;
+    usage.dbLimitBytes = usage.dbBytes + free;
+    usage.localFolder = dataRoot();
+  }
   return ok(usage);
 }

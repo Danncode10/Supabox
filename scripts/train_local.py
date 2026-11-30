@@ -37,6 +37,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("zip", type=Path, nargs="?", help="YOLOv8 .zip downloaded from the Export tab")
     ap.add_argument("--data-dir", type=Path, help="already-unpacked dataset folder (used by the Train button)")
+    ap.add_argument("--out-dir", type=Path, help="where the model goes (default: models/<dataset-id>)")
     ap.add_argument("--status-file", type=Path, help="write JSON progress here (used by the Train button)")
     ap.add_argument("--dataset", required=True, help="dataset id (shown in the Testing tab)")
     ap.add_argument("--epochs", type=int, default=50)
@@ -47,7 +48,8 @@ def main() -> int:
 
     if not UUID.match(args.dataset):
         sys.exit("--dataset must be the dataset id (a UUID), shown in the Testing tab")
-    out = ROOT / "models" / args.dataset.lower()
+    out = args.out_dir.resolve() if args.out_dir else ROOT / "models" / args.dataset.lower()
+    out.mkdir(parents=True, exist_ok=True)
     status_file = args.status_file.resolve() if args.status_file else None
     if args.data_dir:
         args.data_dir = args.data_dir.resolve()

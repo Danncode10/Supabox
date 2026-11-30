@@ -1,5 +1,6 @@
 import { createAdminClient } from "@/lib/supabase/admin";
 import { fail, ok, requireAdmin } from "@/lib/supabase/api";
+import { LOCAL_MODE } from "@/lib/local/mode";
 import { FREE_TIER, IMAGE_BUCKET } from "@/lib/types";
 
 const EXTS = ["jpg", "jpeg", "png", "webp"];
@@ -36,7 +37,7 @@ export async function POST(request: Request) {
 
   const { data: usage } = await ctx.supabase.rpc("storage_usage");
   const used = Number((usage as { storageBytes?: number } | null)?.storageBytes ?? 0);
-  if (used >= FREE_TIER.storageBytes * 0.95) {
+  if (!LOCAL_MODE && used >= FREE_TIER.storageBytes * 0.95) {
     return fail(409, "storage_full", "Storage is over 95% of the free tier. Export and reset a dataset first.");
   }
 
