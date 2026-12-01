@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Camera, CameraOff, Cpu, FileUp, ImageUp, SwitchCamera, Zap } from "lucide-react";
+import { Camera, CameraOff, Cpu, FileUp, ImageUp, Maximize, Minimize, SwitchCamera, Zap } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 import type { Detection } from "@/lib/yolo/detect";
 import type { LocalModelStatus } from "@/app/api/admin/models/[datasetId]/route";
@@ -207,7 +207,7 @@ export function TestPanel({ datasetId, datasetName, doneImages }: { datasetId: s
           <PhotoTest runner={runner} confidence={confidence} label={label} />
         </TabsContent>
         <TabsContent value="camera">
-          {mode === "camera" && <CameraTest runner={runner} confRef={confRef} confidence={confidence} label={label} />}
+          {mode === "camera" && <CameraTest runner={runner} confRef={confRef} label={label} />}
         </TabsContent>
       </Tabs>
     </div>
@@ -316,9 +316,43 @@ function PhotoTest({ runner, confidence, label }: { runner: YoloRunner | null; c
   );
 }
 
+/** Live results in one fixed-height line: anything that grows or shrinks here would shake the video below it. */
+function LiveResults({ dets, label, stats }: { dets: Detection[]; label: LabelFn; stats: Stats | null }) {
+  return (
+    <div className="flex h-7 items-center gap-2 overflow-hidden whitespace-nowrap text-sm">
+      {stats && (
+        <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
+          {stats.ms.toFixed(0)} ms · {stats.fps.toFixed(1)} fps · {stats.count} found · strongest {(stats.top * 100).toFixed(0)}%
+        </span>
+      )}
+      {dets.slice(0, 12).map((d, i) => {
+        const l = label(d.classIndex);
+        return (
+          <span key={i} className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-border px-2.5 py-0.5 text-xs">
+            <span className="size-2 rounded-full" style={{ background: l.color }} aria-hidden />
+            {l.name} {(d.score * 100).toFixed(0)}%
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
+/** "2 empty pot · 1 lettuce", or "0 found" when nothing is detected. */
+function countByClass(dets: Detection[], label: LabelFn) {
+  const counts = new Map<string, number>();
+  for (const d of dets) {
+    const name = label(d.classIndex).name.replace(/_/g, " ");
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
+  return counts.size ? [...counts].map(([name, n]) => `${n} ${name}`).join(" · ") : "0 found";
+}
+
 function CameraTest({
-  runner, confRef, confidence, label,
-}: { runner: YoloRunner | null; confRef: React.RefObject<number>; confidence: number; label: LabelFn }) {
+  runner, confRef, label,
+}: { runner: YoloRunner | null; confRef: React.RefObject<number>; label: LabelFn }) {
+  const frame = useRef<HTMLDivElement>(null);
+  const [full, setFull] = useState(false);
   const video = useRef<HTMLVideoElement>(null);
   const overlay = useRef<HTMLCanvasElement>(null);
   const stream = useRef<MediaStream | null>(null);
@@ -334,6 +368,21 @@ function CameraTest({
     setOn(false);
   }, []);
   const unmounted = useRef(false);
+
+  useEffect(() => {
+    const onChange = () => setFull(document.fullscreenElement !== null && document.fullscreenElement === frame.current);
+    document.addEventListener("fullscreenchange", onChange);
+    return () => document.removeEventListener("fullscreenchange", onChange);
+  }, []);
+
+  const toggleFull = useCallback(async () => {
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else await frame.current?.requestFullscreen();
+    } catch {
+      setErr("This browser can't show the camera in full screen.");
+    }
+  }, []);
 
   const start = useCallback(async (face: "user" | "environment") => {
     setErr(null);
@@ -426,14 +475,36 @@ function CameraTest({
           <SwitchCamera aria-hidden />
           {facing === "user" ? "Front camera" : "Back camera"}
         </Button>
+        {on && (
+          <Button variant="ghost" size="lg" onClick={() => void toggleFull()}><Maximize aria-hidden />Full screen</Button>
+        )}
       </div>
       {!runner && <p className="text-sm text-muted-foreground">Load a model above first.</p>}
       {err && <Alert variant="danger"><AlertDescription>{err}</AlertDescription></Alert>}
-      {on && <Results dets={dets} label={label} stats={stats} confidence={confidence} />}
-      <div className={cn("relative w-fit max-w-full overflow-hidden rounded-xl border border-border bg-muted", !on && "hidden")}>
+      {on && <LiveResults dets={dets} label={label} stats={stats} />}
+      <div
+        ref={frame}
+        onDoubleClick={() => void toggleFull()}
+        className={cn(
+          "relative overflow-hidden",
+          full ? "size-full bg-black" : "w-fit max-w-full rounded-xl border border-border bg-muted",
+          !on && "hidden",
+        )}
+      >
         {/* Front camera shows like a selfie; drawDetections mirrors box positions to match. */}
-        <video ref={video} playsInline muted className={cn("block max-h-[70dvh] w-auto max-w-full", facing === "user" && "-scale-x-100")} />
-        <canvas ref={overlay} className="pointer-events-none absolute inset-0 size-full" aria-hidden />
+        <video ref={video} playsInline muted className={cn("block", full ? "size-full object-contain" : "max-h-[70dvh] w-auto max-w-full", facing === "user" && "-scale-x-100")} />
+        <canvas ref={overlay} className="pointer-events-none absolute inset-0 size-full object-contain" aria-hidden />
+        {full && (
+          <>
+            <p className="pointer-events-none absolute left-6 top-6 rounded-xl bg-black/70 px-6 py-3 text-5xl font-semibold tabular-nums text-white">
+              {countByClass(dets, label)}
+            </p>
+            <p className="pointer-events-none absolute bottom-6 left-6 rounded-lg bg-black/70 px-4 py-2 text-xl text-white">Preview model</p>
+            <Button variant="outline" size="lg" className="absolute bottom-6 right-6" onClick={() => void toggleFull()}>
+              <Minimize aria-hidden />Exit full screen
+            </Button>
+          </>
+        )}
       </div>
     </div>
   );
