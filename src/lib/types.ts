@@ -103,6 +103,8 @@ export interface StorageUsage {
   dbLimitBytes: number; // 500 MiB on free tier
   imageCount: number;
   boxCount: number;
+  /** Local mode only: the folder everything is saved in. */
+  localFolder?: string;
 }
 
 export interface DatasetProgress {

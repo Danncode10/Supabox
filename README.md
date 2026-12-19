@@ -259,6 +259,23 @@ To test a model trained elsewhere in Supabox, export it with `yolo export model=
 
 <br>
 
+## Local mode (no Supabase)
+
+`npm run dev:local` saves everything in a folder on your computer: no account, no internet, no Docker.
+Open `localhost:3000`, go to **Admin** and click **Choose folder** to load any data folder. `npm run dev` is still the online mode for teams.
+
+```text
+your-folder/
+├── supabox.json              datasets, classes, boxes
+└── my-dataset-1a2b3c4d/
+    ├── raw/                  uploaded images
+    └── trained/              YOLO data, runs, best.onnx
+```
+
+Local mode has no login, so it only listens on your own computer.
+
+<br>
+
 ## Export format
 
 <table>

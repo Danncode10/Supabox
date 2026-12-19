@@ -57,7 +57,7 @@ export function UsageMeter() {
       <div className="flex items-center justify-between gap-2">
         <h2 id="usage-h" className="flex items-center gap-2 text-sm font-semibold">
           <HardDrive className="size-4 text-muted-foreground" aria-hidden />
-          Free-tier usage
+          {usage?.localFolder ? "Saved on this computer" : "Free-tier usage"}
         </h2>
         <Button variant="ghost" size="icon-lg" className="-mr-2 md:size-8" onClick={() => void load()} disabled={busy} aria-label="Refresh usage">
           <RefreshCw className={busy ? "animate-spin" : undefined} aria-hidden />
@@ -92,7 +92,7 @@ export function UsageMeter() {
               <dd className="font-mono text-lg font-semibold tabular-nums">{usage.boxCount.toLocaleString("en-US")}</dd>
             </div>
           </dl>
-          {worst >= 80 && (
+          {worst >= 80 && !usage.localFolder && (
             <Alert variant={worst >= 95 ? "danger" : "warning"}>
               <AlertDescription>
                 {worst >= 95

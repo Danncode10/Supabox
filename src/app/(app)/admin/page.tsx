@@ -3,6 +3,7 @@ import Link from "next/link";
 import { ChevronRight, Download, Plus, Upload } from "lucide-react";
 import { getDatasetSummaries, pctDone, statusVariant } from "@/components/admin/dataset-stats";
 import { NewDatasetButton, NewDatasetPanel } from "@/components/admin/new-dataset-panel";
+import { LocalFolder } from "@/components/admin/local-folder";
 import { UsageMeter } from "@/components/admin/usage-meter";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -34,7 +35,7 @@ async function Datasets() {
       <EmptyState
         icon={<Upload />}
         title="Create a dataset to start uploading"
-        description="A dataset holds your images, classes and labels. Images go into the Supabase images bucket and export as one YOLOv8 zip."
+        description="A dataset holds your images, classes and labels, and exports as one YOLOv8 zip."
         action={
           <Button asChild size="lg">
             <Link href="/admin?new=1" scroll={false}>
@@ -151,6 +152,8 @@ export default function AdminHome() {
       <Suspense fallback={null}>
         <NewDatasetPanel />
       </Suspense>
+
+      <LocalFolder />
 
       <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,1fr)_18rem]">
         <section aria-label="All datasets">

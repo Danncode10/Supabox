@@ -1,11 +1,16 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
+import { LOCAL_MODE } from "@/lib/local/mode";
 import { SUPABASE_ANON_KEY, SUPABASE_URL } from "@/lib/supabase/env";
 
 const PUBLIC_PREFIXES = ["/login", "/auth"];
 
 /** Session refresh + optimistic route guards. Real authorization is RLS + route handler checks. */
 export async function proxy(request: NextRequest) {
+  if (LOCAL_MODE) {
+    // No accounts in local mode, so there is nothing to sign in to.
+    return request.nextUrl.pathname === "/login" ? NextResponse.redirect(new URL("/", request.url)) : NextResponse.next({ request });
+  }
   let response = NextResponse.next({ request });
 
   const supabase = createServerClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
