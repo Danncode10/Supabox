@@ -1,53 +1,17 @@
 "use client";
 
 import { useState } from "react";
-import { Check, ChevronRight, CircleHelp, Copy, RotateCcw, Wrench } from "lucide-react";
+import { ChevronRight, CircleHelp, Cloud, RotateCcw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
-  Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
 } from "@/components/ui/dialog";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-
-const SETUP = [
-  "cd ~/Desktop/Supabox",
-  "python3 -m venv .venv",
-  "source .venv/bin/activate",
-  "pip install --timeout 120 --retries 10 ultralytics onnx onnxslim",
-].join("\n");
-
-/** Multi-line command block that wraps instead of scrolling sideways, with one copy button. */
-function CodeBlock({ text }: { text: string }) {
-  const [copied, setCopied] = useState(false);
-  return (
-    <div className="relative rounded-lg border border-border bg-background">
-      <pre className="whitespace-pre-wrap break-words py-3 pl-4 pr-12 font-mono text-xs leading-relaxed text-foreground">
-        {text.split("\n").map((line) => (
-          <span key={line} className="block">
-            <span className="select-none text-muted-foreground">$ </span>
-            {line}
-          </span>
-        ))}
-      </pre>
-      <Button
-        variant="ghost"
-        size="icon-sm"
-        className="absolute right-1.5 top-1.5"
-        aria-label={copied ? "Copied" : "Copy commands"}
-        onClick={async () => {
-          try {
-            await navigator.clipboard.writeText(text);
-            setCopied(true);
-            setTimeout(() => setCopied(false), 1500);
-          } catch {
-            /* clipboard blocked; text is still selectable */
-          }
-        }}
-      >
-        {copied ? <Check className="text-success" aria-hidden /> : <Copy aria-hidden />}
-      </Button>
-    </div>
-  );
-}
 
 function Step({ n, title, children }: { n: number; title: string; children: React.ReactNode }) {
   return (
@@ -64,56 +28,9 @@ function Step({ n, title, children }: { n: number; title: string; children: Reac
 }
 
 const code = "whitespace-nowrap rounded bg-muted px-1 py-0.5 font-mono text-xs text-foreground";
-
-const ACTIVATE = ["cd ~/Desktop/Supabox", "source .venv/bin/activate"].join("\n");
-
 const b = "text-foreground";
 
-function DownloadStep({ n, again }: { n: number; again?: boolean }) {
-  return (
-    <Step n={n} title={again ? "Download the updated dataset" : "Download the dataset"}>
-      <p>
-        Open the <strong className={b}>Export</strong> tab and click <strong className={b}>Download YOLOv8 .zip</strong>. Leave it zipped in Downloads.
-      </p>
-      {again && (
-        <p>
-          Delete the old zip from Downloads first. Otherwise macOS saves the new one as <code className={code}>Name (1).zip</code> and you would train on
-          the old labels.
-        </p>
-      )}
-    </Step>
-  );
-}
-
-function TrainStep({ n, trainCmd, again }: { n: number; trainCmd: string; again?: boolean }) {
-  return (
-    <Step n={n} title="Train">
-      <p>{again ? "In that Terminal window:" : "In the same Terminal window:"}</p>
-      <CodeBlock text={trainCmd} />
-      <p>
-        Uses your Mac&apos;s GPU; about 5 to 15 minutes for 40 images on an M1. Wait for <code className={code}>Done: …/best.onnx</code>.
-        {again && " The new model replaces the old one."}
-      </p>
-    </Step>
-  );
-}
-
-function TestStep({ n }: { n: number }) {
-  return (
-    <Step n={n} title="Test it here">
-      <p>
-        Click <strong className={b}>Reload local model</strong>, then use <strong className={b}>Photo</strong> or <strong className={b}>Live camera</strong>.
-        Missing detections? Lower the confidence slider. Wrong boxes? Raise it.
-      </p>
-    </Step>
-  );
-}
-
-/**
- * Two guides: first-time setup (install Python deps, then train) and the short loop for
- * retraining after more labeling. Opens on "Train again" once a local model exists.
- */
-export function TestGuide({ trainCmd, hasModel }: { trainCmd: string; hasModel: boolean }) {
+export function TestGuide({ hasModel }: { hasModel: boolean }) {
   const [tab, setTab] = useState<"first" | "again">(hasModel ? "again" : "first");
   return (
     <Dialog onOpenChange={(open) => open && setTab(hasModel ? "again" : "first")}>
@@ -125,44 +42,71 @@ export function TestGuide({ trainCmd, hasModel }: { trainCmd: string; hasModel: 
       </DialogTrigger>
       <DialogContent className="max-w-2xl grid-cols-[minmax(0,1fr)] gap-6">
         <DialogHeader>
-          <DialogTitle>Train and test your model</DialogTitle>
+          <DialogTitle>Train and test on Google Colab</DialogTitle>
           <DialogDescription>
-            Train a YOLOv8 model on this Mac from your labels, then test it here on a photo or live camera.
+            Run the Colab Worker notebook once per session for free GPU training and Google Drive storage, then test your ONNX model in the browser.
           </DialogDescription>
         </DialogHeader>
 
         <Tabs value={tab} onValueChange={(v) => setTab(v as "first" | "again")} className="gap-6">
           <TabsList aria-label="Guide" className="grid w-full grid-cols-2">
-            <TabsTrigger value="first"><Wrench aria-hidden />First time</TabsTrigger>
-            <TabsTrigger value="again"><RotateCcw aria-hidden />Train again</TabsTrigger>
+            <TabsTrigger value="first"><Cloud aria-hidden />Connect Colab</TabsTrigger>
+            <TabsTrigger value="again"><RotateCcw aria-hidden />Retrain</TabsTrigger>
           </TabsList>
 
           <TabsContent value="first" className="flex flex-col gap-6">
-            <p className="text-sm text-muted-foreground">Do this once on this Mac. It installs YOLO and trains your first model.</p>
+            <p className="text-sm text-muted-foreground">No local Python setup needed. Everything runs in Google Colab and persists in Google Drive.</p>
             <ol className="flex flex-col gap-6">
-              <DownloadStep n={1} />
-              <Step n={2} title="Install YOLO">
-                <p>Open Terminal (⌘ Space, type Terminal), paste these and press Return:</p>
-                <CodeBlock text={SETUP} />
-                <p>Downloads PyTorch (about 1 GB), so give it a few minutes. If it times out, run the last line again.</p>
+              <Step n={1} title="Start colab_worker.ipynb in Google Colab">
+                <p>
+                  Upload <code className={code}>colab_worker.ipynb</code> to Google Colab, switch runtime to <strong className={b}>T4 GPU</strong>, and run all cells.
+                </p>
+                <p>
+                  Approve Google Drive access. Files are stored under <code className={code}>/content/drive/MyDrive/Colab/supabox/</code>.
+                </p>
               </Step>
-              <TrainStep n={3} trainCmd={trainCmd} />
-              <TestStep n={4} />
+              <Step n={2} title="Paste the Cloudflare Tunnel URL and API Token">
+                <p>
+                  Copy the printed <code className={code}>https://…trycloudflare.com</code> URL and Bearer <strong className={b}>API Token</strong> into{" "}
+                  <strong className={b}>Admin → Colab Compute</strong> and click <strong className={b}>Test Connection</strong>.
+                </p>
+              </Step>
+              <Step n={3} title="Click Train on Colab">
+                <p>
+                  Choose Quick (25), Normal (50), or Thorough (100) epochs and click <strong className={b}>Train on Colab</strong>. Progress updates live and saves{" "}
+                  <code className={code}>best.onnx</code> in Google Drive <code className={code}>models/</code>.
+                </p>
+              </Step>
+              <Step n={4} title="Test on a photo or live camera">
+                <p>
+                  Once finished, the ONNX model downloads automatically to the browser. Try <strong className={b}>Photo</strong> or <strong className={b}>Live camera</strong> and adjust the confidence slider.
+                </p>
+              </Step>
             </ol>
           </TabsContent>
 
           <TabsContent value="again" className="flex flex-col gap-6">
             <p className="text-sm text-muted-foreground">
-              Already set up? After labeling more images or fixing boxes, retrain with these steps. No reinstalling.
+              Labeled more images or corrected boxes? Retrain directly without exporting a zip.
             </p>
             <ol className="flex flex-col gap-6">
-              <DownloadStep n={1} again />
-              <Step n={2} title="Open Terminal in the project">
-                <p>Every new Terminal window needs this first:</p>
-                <CodeBlock text={ACTIVATE} />
+              <Step n={1} title="Verify the Colab tunnel is online">
+                <p>
+                  If your Colab session restarted, re-run <code className={code}>colab_worker.ipynb</code> and paste the new Cloudflare Tunnel URL in{" "}
+                  <strong className={b}>Colab Compute Settings</strong>. Your previous images and models remain safe in Google Drive.
+                </p>
               </Step>
-              <TrainStep n={3} trainCmd={trainCmd} again />
-              <TestStep n={4} />
+              <Step n={2} title="Click Train again">
+                <p>
+                  Colab rebuilds the YOLO dataset from your latest Postgres labels and Drive images, trains on GPU, and overwrites{" "}
+                  <code className={code}>models/&lt;dataset&gt;/best.onnx</code>.
+                </p>
+              </Step>
+              <Step n={3} title="Test the updated model">
+                <p>
+                  The new model loads automatically when training completes (or click <strong className={b}>Reload Drive model</strong>).
+                </p>
+              </Step>
             </ol>
           </TabsContent>
         </Tabs>
@@ -173,13 +117,10 @@ export function TestGuide({ trainCmd, hasModel }: { trainCmd: string; hasModel: 
             Troubleshooting
           </summary>
           <ul className="list-disc space-y-2 px-4 pb-4 pl-9 text-muted-foreground">
-            <li><strong className={b}>pip times out:</strong> run the install command again. It resumes where it stopped.</li>
-            <li><strong className={b}>&quot;ultralytics is not installed&quot;:</strong> you are outside the venv. Run <code className={code}>source .venv/bin/activate</code>.</li>
-            <li><strong className={b}>&quot;zip not found&quot;:</strong> the file in Downloads has another name. Change the <code className={code}>~/Downloads/….zip</code> path in the train command.</li>
-            <li><strong className={b}>Shows CPU (WASM), not WebGPU:</strong> use Chrome for the fastest live camera. Safari still works, just slower.</li>
-            <li><strong className={b}>Camera blocked:</strong> click the camera icon in the address bar, allow it, then press Start camera again.</li>
-            <li><strong className={b}>It detects other people as your class:</strong> add photos that also contain other people or objects, box only your class, then train again.</li>
-            <li><strong className={b}>Testing on another computer or the live site:</strong> the <code className={code}>models/</code> folder only exists on this Mac. Use <strong className={b}>Choose .onnx file</strong> and pick <code className={code}>models/&lt;dataset&gt;/best.onnx</code>.</li>
+            <li><strong className={b}>Tunnel offline / timed out:</strong> Colab runtimes sleep after inactivity. Re-run the notebook and paste the new <code className={code}>trycloudflare.com</code> URL.</li>
+            <li><strong className={b}>401 Invalid API token:</strong> Make sure the Bearer token in Colab Compute Settings matches the token printed by the active notebook cell.</li>
+            <li><strong className={b}>Shows CPU (WASM), not WebGPU:</strong> Use Chrome or Edge for fastest live camera inference; Safari still works via WASM.</li>
+            <li><strong className={b}>Camera blocked:</strong> Allow camera access in your browser&apos;s address bar, then click Start camera again.</li>
           </ul>
         </details>
       </DialogContent>

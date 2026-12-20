@@ -1,9 +1,9 @@
 import { Suspense } from "react";
 import Link from "next/link";
 import { ChevronRight, Download, Plus, Upload } from "lucide-react";
+import { ColabComputeSettings } from "@/components/admin/colab-settings";
 import { getDatasetSummaries, pctDone, statusVariant } from "@/components/admin/dataset-stats";
 import { NewDatasetButton, NewDatasetPanel } from "@/components/admin/new-dataset-panel";
-import { LocalFolder } from "@/components/admin/local-folder";
 import { UsageMeter } from "@/components/admin/usage-meter";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -153,7 +153,7 @@ export default function AdminHome() {
         <NewDatasetPanel />
       </Suspense>
 
-      <LocalFolder />
+      <ColabComputeSettings />
 
       <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,1fr)_18rem]">
         <section aria-label="All datasets">

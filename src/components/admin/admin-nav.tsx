@@ -2,12 +2,13 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { LayoutDashboard, ScanSearch, Users } from "lucide-react";
+import { Cloud, LayoutDashboard, ScanSearch, Users } from "lucide-react";
 
 import { cn } from "@/lib/utils";
 
 const links = [
   { href: "/admin", label: "Datasets", icon: LayoutDashboard },
+  { href: "/admin/compute", label: "Compute", icon: Cloud },
   { href: "/admin/users", label: "Users", icon: Users },
   { href: "/", label: "Label", icon: ScanSearch },
 ] as const;
@@ -26,7 +27,7 @@ export function AdminNav() {
       aria-label="Admin sections"
       className="fixed inset-x-0 bottom-0 z-40 border-t border-border bg-background pb-[env(safe-area-inset-bottom)] lg:hidden"
     >
-      <ul className="mx-auto grid max-w-md grid-cols-3">
+      <ul className="mx-auto grid max-w-md grid-cols-4">
         {links.map((l) => {
           const active = isActive(pathname, l.href);
           return (

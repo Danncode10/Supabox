@@ -4,6 +4,8 @@ import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { AlertTriangle, Trash2 } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
+import { colabDeleteDataset } from "@/lib/colab/client";
+import { isColabConfigured } from "@/lib/colab/config";
 import type { DeleteDatasetResult } from "@/app/api/admin/datasets/[id]/route";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -67,6 +69,11 @@ export function DeleteDatasetPanel({
     setErr(null);
     try {
       await api<DeleteDatasetResult>(`/api/admin/datasets/${datasetId}`, { method: "DELETE" });
+      if (isColabConfigured()) {
+        await colabDeleteDataset(datasetId).catch(() => {});
+        const { pushDbToDrive } = await import("@/lib/colab/sync");
+        await pushDbToDrive().catch(() => {});
+      }
       router.replace("/admin");
       router.refresh();
     } catch (e) {
@@ -85,7 +92,7 @@ export function DeleteDatasetPanel({
           <h2 id="del-h">Delete dataset</h2>
         </CardTitle>
         <CardDescription>
-          Permanently removes this dataset, its classes, images and boxes, and every file it stored in the Supabase images bucket.
+          Permanently removes this dataset, its classes, images and boxes, and cleans up its Google Drive folder via the Colab Worker.
         </CardDescription>
       </CardHeader>
       <CardContent>
@@ -106,12 +113,12 @@ export function DeleteDatasetPanel({
             </DialogHeader>
 
             <Alert variant="danger">
-              <AlertTitle>Everything in the Supabase bucket for this dataset will be gone</AlertTitle>
+              <AlertTitle>Everything stored for this dataset will be gone</AlertTitle>
               <AlertDescription>
                 <ul className="mt-1 list-disc pl-4">
                   <li>
                     {impact ? `${impact.images} image file${impact.images === 1 ? "" : "s"} (${fmtBytes(impact.bytes)})` : "All image files"}{" "}
-                    deleted from the images bucket
+                    removed from Google Drive (when Colab Worker is connected)
                   </li>
                   <li>{impact ? `${impact.boxes} labeled box${impact.boxes === 1 ? "" : "es"}` : "All labeled boxes"} and every class</li>
                   <li>Labelers lose access to it immediately</li>

@@ -1,37 +1,40 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Camera, CameraOff, Cpu, FileUp, ImageUp, Maximize, Minimize, SwitchCamera, Zap } from "lucide-react";
+import { Camera, CameraOff, Cpu, FileUp, ImageUp, Maximize, Minimize, RefreshCw, SwitchCamera, Zap } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
+import {
+  ColabError,
+  colabProcessJson,
+  fetchColabModelBuffer,
+  type ColabModelMeta,
+  type ColabTrainStatusResponse,
+} from "@/lib/colab/client";
+import { COLAB_CHANGE_EVENT, isColabConfigured } from "@/lib/colab/config";
 import type { Detection } from "@/lib/yolo/detect";
-import type { LocalModelStatus } from "@/app/api/admin/models/[datasetId]/route";
 import { contrastText, FALLBACK_COLOR } from "@/components/annotator/class-color";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
-import { CopyLine } from "./export-panel";
 import { TestGuide } from "./test-guide";
 import { TrainCard } from "./train-card";
-import { api } from "./ui";
 import { drawDetections, YoloRunner } from "./yolo-runner";
 
 type Cls = { name: string; color: string };
-type Source = { kind: "local"; status: Extract<LocalModelStatus, { available: true }> } | { kind: "file"; name: string; bytes: number };
+type ColabModelInfo = { available: true; path: string; bytes: number; updatedAt?: string; meta: ColabModelMeta | null } | { available: false };
+type Source = { kind: "colab"; info: Extract<ColabModelInfo, { available: true }> } | { kind: "file"; name: string; bytes: number };
 type Stats = { ms: number; fps: number; count: number; top: number };
 
-function slug(name: string) {
-  return name.replace(/[^\w.-]+/g, "_") || "dataset";
-}
-
-export function TestPanel({ datasetId, datasetName, doneImages }: { datasetId: string; datasetName: string; doneImages: number | null }) {
+export function TestPanel({ datasetId, doneImages }: { datasetId: string; datasetName: string; doneImages: number | null }) {
   const [classes, setClasses] = useState<Cls[]>([]);
-  const [local, setLocal] = useState<LocalModelStatus | null>(null);
+  const [remote, setRemote] = useState<ColabModelInfo | null>(null);
   const [source, setSource] = useState<Source | null>(null);
   const [runner, setRunner] = useState<YoloRunner | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loadingStage, setLoadingStage] = useState<string | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
   const [err, setErr] = useState<string | null>(null);
   const [confidence, setConfidence] = useState(0.25);
   const [mode, setMode] = useState<"photo" | "camera">("photo");
@@ -41,21 +44,38 @@ export function TestPanel({ datasetId, datasetName, doneImages }: { datasetId: s
     confRef.current = confidence;
   }, [confidence]);
 
-  const checkLocal = useCallback(async () => {
+  const checkRemoteModel = useCallback(async () => {
+    if (!isColabConfigured()) {
+      setRemote({ available: false });
+      return;
+    }
     try {
-      setLocal(await api<LocalModelStatus>(`/api/admin/models/${datasetId}`));
+      const res = await colabProcessJson<ColabTrainStatusResponse>({
+        action: "train_status",
+        dataset_id: datasetId,
+      });
+      if (res.model?.available && res.model.path) {
+        setRemote({
+          available: true,
+          path: res.model.path,
+          bytes: res.model.bytes ?? 0,
+          updatedAt: res.model.updatedAt,
+          meta: res.model.meta ?? null,
+        });
+      } else {
+        setRemote({ available: false });
+      }
     } catch {
-      setLocal({ available: false });
+      setRemote({ available: false });
     }
   }, [datasetId]);
 
-  // false once the server says training can't run here (not localhost): show the manual path instead.
-  const [localTraining, setLocalTraining] = useState(true);
-  const onUnavailable = useCallback(() => setLocalTraining(false), []);
   const onModelReady = useCallback(() => {
     setSource(null);
-    void checkLocal();
-  }, [checkLocal]);
+    setErr(null);
+    setReloadNonce((n) => n + 1);
+    void checkRemoteModel();
+  }, [checkRemoteModel]);
 
   useEffect(() => {
     void createClient()
@@ -65,42 +85,89 @@ export function TestPanel({ datasetId, datasetName, doneImages }: { datasetId: s
       .order("idx")
       .then(({ data }) => setClasses((data ?? []).map((c) => ({ name: c.name as string, color: c.color as string }))));
     // eslint-disable-next-line react-hooks/set-state-in-effect -- initial fetch
-    void checkLocal();
-  }, [datasetId, checkLocal]);
+    void checkRemoteModel();
+    const onChange = () => {
+      setSource(null);
+      setReloadNonce((n) => n + 1);
+      void checkRemoteModel();
+    };
+    window.addEventListener(COLAB_CHANGE_EVENT, onChange);
+    return () => window.removeEventListener(COLAB_CHANGE_EVENT, onChange);
+  }, [datasetId, checkRemoteModel]);
 
-  const load = useCallback(async (bytes: ArrayBuffer, src: Source, imgsz?: number) => {
-    setLoading(true);
+  const load = useCallback(async (bytes: ArrayBuffer, src: Source, imgsz?: number, isCancelled?: () => boolean) => {
+    setLoadingStage("Starting ONNX Runtime in browser…");
     setErr(null);
     try {
       const next = await YoloRunner.create(bytes, imgsz ?? 640);
+      if (isCancelled?.()) {
+        await next.dispose();
+        return;
+      }
       setRunner(next);
       setSource(src);
-      setNames(src.kind === "local" ? src.status.meta?.names ?? null : null);
+      setNames(src.kind === "colab" ? src.info.meta?.names ?? null : null);
     } catch (e) {
-      setErr(`Could not load the model: ${(e as Error).message}. Export it with: yolo export model=best.pt format=onnx`);
+      if (!isCancelled?.()) {
+        setErr(`Could not load the model: ${(e as Error).message}`);
+      }
+    } finally {
+      if (!isCancelled?.()) setLoadingStage(null);
     }
-    setLoading(false);
   }, []);
 
-  // Auto-load the localhost model once it's found.
+  // Auto-load the Colab / Google Drive model once it is found.
   useEffect(() => {
-    if (!local?.available || source) return;
+    if (!remote?.available || source) {
+      return;
+    }
+    const controller = new AbortController();
+    let cancelled = false;
+    const isCancelled = () => cancelled;
+    const expectedTotal = remote.bytes || 0;
+    const fmtMb = (b: number) => (b / (1024 * 1024)).toFixed(1);
     void (async () => {
+      setLoadingStage(
+        expectedTotal
+          ? `Downloading best.onnx from Google Drive (0.0 / ${fmtMb(expectedTotal)} MB)…`
+          : "Downloading best.onnx from Google Drive…",
+      );
+      setErr(null);
       try {
-        const res = await fetch(`/api/admin/models/${datasetId}?file=1`);
-        if (!res.ok) return setErr("Found a local model but could not read it.");
-        await load(await res.arrayBuffer(), { kind: "local", status: local }, local.meta?.imgsz);
-      } catch {
-        setErr("Found a local model but could not read it.");
+        const buf = await fetchColabModelBuffer(remote.path, {
+          expectedBytes: expectedTotal,
+          signal: controller.signal,
+          onProgress: (loaded, total, viaProxy) => {
+            if (cancelled) return;
+            const denom = total || expectedTotal;
+            const pct = denom > 0 ? ` · ${Math.min(100, Math.round((loaded / denom) * 100))}%` : "";
+            const via = viaProxy ? " via relay" : "";
+            setLoadingStage(
+              denom > 0
+                ? `Downloading best.onnx${via} (${fmtMb(loaded)} / ${fmtMb(denom)} MB${pct})…`
+                : `Downloading best.onnx${via} (${fmtMb(loaded)} MB)…`,
+            );
+          },
+        });
+        if (cancelled) return;
+        await load(buf, { kind: "colab", info: remote }, remote.meta?.imgsz, isCancelled);
+      } catch (e) {
+        if (!cancelled) {
+          setErr(e instanceof ColabError ? e.message : (e as Error).message || "Could not download the trained model from Colab Worker.");
+          setLoadingStage(null);
+        }
       }
     })();
-  }, [local, source, datasetId, load]);
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [remote, source, reloadNonce, load]);
 
   useEffect(() => () => void runner?.dispose(), [runner]);
 
   const label = useCallback(
     (i: number) => {
-      // Export renumbers classes 0..N-1 in index order, so dataset classes line up with model output.
       const name = names?.[i] ?? classes[i]?.name ?? `class ${i}`;
       const color = classes.find((c) => c.name === name)?.color ?? classes[i]?.color ?? FALLBACK_COLOR;
       return { name, color, text: contrastText(color) };
@@ -108,53 +175,41 @@ export function TestPanel({ datasetId, datasetName, doneImages }: { datasetId: s
     [names, classes],
   );
 
-  const trainCmd = `python3 scripts/train_local.py ~/Downloads/${slug(datasetName)}.zip --dataset ${datasetId}`;
-
   return (
     <div className="flex flex-col gap-6">
       <Card>
         <CardHeader>
           <CardTitle><h2>Model</h2></CardTitle>
-          {!localTraining && <CardAction><TestGuide trainCmd={trainCmd} hasModel={local?.available === true} /></CardAction>}
-          <CardDescription>Train on your labels, then try the model on a photo or your camera.</CardDescription>
+          <CardAction><TestGuide hasModel={remote?.available === true} /></CardAction>
+          <CardDescription>Train on your Google Colab GPU, then test the exported ONNX model in the browser on a photo or live camera.</CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-4">
           {source && runner && (
             <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
               <Badge variant="success" dot>Model ready</Badge>
               {source.kind === "file" && <span className="font-medium">{source.name}</span>}
+              {source.kind === "colab" && <span className="font-mono text-xs text-muted-foreground">Drive models/{source.info.path}</span>}
               <span className="inline-flex items-center gap-1 text-muted-foreground">
                 {runner.backend === "webgpu" ? <Zap className="size-4 text-primary" aria-hidden /> : <Cpu className="size-4" aria-hidden />}
                 {runner.backend === "webgpu" ? "GPU" : "CPU"}
               </span>
-              {source.kind === "local" && source.status.meta?.mAP50 != null && (
-                <span className="text-muted-foreground">validation mAP50 {(source.status.meta.mAP50 * 100).toFixed(0)}%</span>
+              {source.kind === "colab" && source.info.meta?.mAP50 != null && (
+                <span className="text-muted-foreground">validation mAP50 {(source.info.meta.mAP50 * 100).toFixed(0)}%</span>
               )}
-              {source.kind === "local" && source.status.meta?.trainedAt && (
-                <span className="text-muted-foreground">trained {source.status.meta.trainedAt.slice(0, 16).replace("T", " ")}</span>
+              {source.kind === "colab" && source.info.meta?.trainedAt && (
+                <span className="text-muted-foreground">trained {source.info.meta.trainedAt.slice(0, 16).replace("T", " ")}</span>
               )}
             </div>
           )}
-          {loading && <p className="text-sm text-muted-foreground" aria-live="polite">Loading model…</p>}
+          {loadingStage && <p className="text-sm text-muted-foreground" aria-live="polite">{loadingStage}</p>}
 
-          {localTraining ? (
-            <TrainCard datasetId={datasetId} doneImages={doneImages} onModelReady={onModelReady} onUnavailable={onUnavailable} />
-          ) : (
-            !source && (
-              <>
-                <Alert>
-                  <AlertTitle>No model loaded</AlertTitle>
-                  <AlertDescription>
-                    Training runs on your own computer with <code className="font-mono">npm run dev</code> at localhost. Here you can load a
-                    trained <code className="font-mono">best.onnx</code> file instead.
-                  </AlertDescription>
-                </Alert>
-                <CopyLine text={trainCmd} />
-              </>
-            )
-          )}
+          <TrainCard datasetId={datasetId} doneImages={doneImages} onModelReady={onModelReady} />
 
           <div className="flex flex-wrap gap-2">
+            <Button variant="outline" size="lg" className="md:h-9" onClick={onModelReady}>
+              <RefreshCw aria-hidden />
+              Reload Drive model
+            </Button>
             <Button asChild variant="ghost" size="lg" className="md:h-9">
               <label>
                 <FileUp aria-hidden />
@@ -258,7 +313,6 @@ function PhotoTest({ runner, confidence, label }: { runner: YoloRunner | null; c
 
   useEffect(() => () => { if (img) URL.revokeObjectURL(img.url); }, [img]);
 
-  // Re-run whenever the image, model or threshold changes.
   useEffect(() => {
     if (!img || !runner) return;
     let live = true;
@@ -297,7 +351,7 @@ function PhotoTest({ runner, confidence, label }: { runner: YoloRunner | null; c
         <label className={cn(!runner && "pointer-events-none opacity-50")}>
           <ImageUp aria-hidden />
           {img ? "Try another photo" : "Upload or take a photo"}
-          <input type="file" accept="image/*" capture="environment" className="sr-only" disabled={!runner} onChange={(e) => { void pick(e.target.files?.[0]); e.target.value = ""; }} />
+          <input type="file" accept="image/*" className="sr-only" disabled={!runner} onChange={(e) => { void pick(e.target.files?.[0]); e.target.value = ""; }} />
         </label>
       </Button>
       {!runner && <p className="text-sm text-muted-foreground">Load a model above first.</p>}
@@ -316,7 +370,6 @@ function PhotoTest({ runner, confidence, label }: { runner: YoloRunner | null; c
   );
 }
 
-/** Live results in one fixed-height line: anything that grows or shrinks here would shake the video below it. */
 function LiveResults({ dets, label, stats }: { dets: Detection[]; label: LabelFn; stats: Stats | null }) {
   return (
     <div className="flex h-7 items-center gap-2 overflow-hidden whitespace-nowrap text-sm">
@@ -338,7 +391,6 @@ function LiveResults({ dets, label, stats }: { dets: Detection[]; label: LabelFn
   );
 }
 
-/** "2 empty pot · 1 lettuce", or "0 found" when nothing is detected. */
 function countByClass(dets: Detection[], label: LabelFn) {
   const counts = new Map<string, number>();
   for (const d of dets) {
@@ -420,7 +472,6 @@ function CameraTest({
     };
   }, [stop]);
 
-  // Detection loop: one frame in flight at a time, so slow devices drop frames instead of lagging.
   useEffect(() => {
     if (!on || !runner) return;
     let raf = 0;
@@ -449,7 +500,6 @@ function CameraTest({
     };
     raf = requestAnimationFrame(() => void tick());
     return () => {
-      // A detect() still in flight would otherwise schedule another frame after cleanup.
       alive = false;
       cancelAnimationFrame(raf);
     };
@@ -491,7 +541,6 @@ function CameraTest({
           !on && "hidden",
         )}
       >
-        {/* Front camera shows like a selfie; drawDetections mirrors box positions to match. */}
         <video ref={video} playsInline muted className={cn("block", full ? "size-full object-contain" : "max-h-[70dvh] w-auto max-w-full", facing === "user" && "-scale-x-100")} />
         <canvas ref={overlay} className="pointer-events-none absolute inset-0 size-full object-contain" aria-hidden />
         {full && (

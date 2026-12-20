@@ -92,3 +92,63 @@ export async function planExport(
   }
   return { entries: gen(), imageCount: images.length, labelCount, splitCounts };
 }
+
+export type ManifestEntry =
+  | { zip_path: string; source_path: string }
+  | { zip_path: string; text_content: string };
+
+export interface ExportManifest {
+  datasetId: string;
+  imageCount: number;
+  labelCount: number;
+  splitCounts: Record<Split, number>;
+  dataYaml: string;
+  entries: ManifestEntry[];
+}
+
+/**
+ * Builds a JSON-serializable YOLO dataset manifest (data.yaml, label .txt files, and Drive
+ * image source paths) so the Google Colab Worker can assemble zips or train directly from Drive.
+ */
+export async function buildExportManifest(
+  datasetId: string,
+  src: Omit<ExportSource, "downloadImage">,
+  opts: BuildOptions = {},
+): Promise<ExportManifest> {
+  const [classes, allImages] = await Promise.all([src.listClasses(datasetId), src.listImages(datasetId)]);
+  const sortedClasses = [...classes].sort((a, b) => a.index - b.index);
+  const classIndexById = new Map(sortedClasses.map((c, dense) => [c.id, dense]));
+  const keep = new Set<ImageStatus>(EXPORT_STATUSES[opts.status ?? "done"]);
+  const images = allImages.filter((i) => keep.has(i.status));
+  const boxesByImage = images.length ? await src.listBoxes(images.map((i) => i.id)) : new Map();
+  const ratios = opts.ratios ?? DEFAULT_RATIOS;
+  const splits = assignSplits(images, ratios, opts.seed);
+  const stems = uniqueStems([...images].sort((a, b) => a.number - b.number), (i) => i.name);
+
+  const splitCounts: Record<Split, number> = { train: 0, val: 0, test: 0 };
+  for (const s of splits.values()) splitCounts[s]++;
+
+  const texts = new Map<string, string>();
+  let labelCount = 0;
+  for (const img of images) {
+    const text = boxesToLabelText(boxesByImage.get(img.id) ?? [], classIndexById);
+    texts.set(img.id, text);
+    if (text) labelCount += text.split("\n").length - 1;
+  }
+
+  const dataYaml = buildDataYaml(
+    sortedClasses.map((c) => c.name),
+    { test: splitCounts.test > 0, val: splitCounts.val > 0 ? "val" : "train" },
+  );
+
+  const ordered = [...images].sort((a, b) => a.number - b.number);
+  const entries: ManifestEntry[] = [{ zip_path: "data.yaml", text_content: dataYaml }];
+  for (const img of ordered) {
+    const split = splits.get(img)!;
+    const stem = stems.get(img)!;
+    entries.push({ zip_path: `images/${split}/${stem}.${extOf(img.storagePath)}`, source_path: img.storagePath });
+    entries.push({ zip_path: `labels/${split}/${stem}.txt`, text_content: texts.get(img.id) ?? "" });
+  }
+  return { datasetId, imageCount: images.length, labelCount, splitCounts, dataYaml, entries };
+}
+

@@ -2,6 +2,7 @@ import { Suspense } from "react";
 import Link from "next/link";
 import { ArrowRight, Images, Plus, ScanSearch, Settings2, Upload } from "lucide-react";
 
+import { ColabSettingsDialogButton } from "@/components/admin/colab-settings";
 import { getDatasetSummaries, pctDone, statusVariant, type DatasetSummary } from "@/components/admin/dataset-stats";
 import { SignOutButton } from "@/components/admin/sign-out-button";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -195,6 +196,7 @@ export default function Home() {
         <div className="mx-auto flex w-full max-w-5xl items-center justify-between gap-4 px-4 py-2 sm:px-6">
           <Logo />
           <div className="flex items-center gap-2">
+            <ColabSettingsDialogButton />
             <Suspense fallback={<Skeleton className="h-12 w-24 rounded-lg md:h-10" />}>
               <AdminEntry />
             </Suspense>

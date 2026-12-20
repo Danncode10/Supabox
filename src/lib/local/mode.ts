@@ -2,7 +2,10 @@
  * Local mode (`npm run dev:local`): everything is saved in a folder on this computer instead of
  * Supabase. No account, no internet, no Docker. Set by scripts/dev-local.mjs; off everywhere else.
  */
-export const LOCAL_MODE = process.env.NEXT_PUBLIC_SUPABOX_LOCAL === "1";
+export const LOCAL_MODE =
+  process.env.NEXT_PUBLIC_SUPABOX_LOCAL === "1" ||
+  !process.env.NEXT_PUBLIC_SUPABASE_URL?.trim() ||
+  !process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim();
 
 /** Path the local backend answers on, shaped like a Supabase project URL. */
 export const LOCAL_API_PATH = "/local-db";

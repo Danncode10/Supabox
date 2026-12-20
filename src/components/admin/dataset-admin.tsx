@@ -305,7 +305,7 @@ export function DatasetAdmin({
                 onFiles={handleFiles}
                 hint={
                   empty
-                    ? `No images yet. Files are renamed ${ds.name_prefix}_${String(ds.next_number).padStart(ds.number_pad, "0")} and up, and saved to the Supabase images bucket.`
+                    ? `No images yet. Files are renamed ${ds.name_prefix}_${String(ds.next_number).padStart(ds.number_pad, "0")} and up, and stored in Google Drive via your Colab Worker.`
                     : undefined
                 }
               />

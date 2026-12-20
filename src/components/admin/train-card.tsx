@@ -1,10 +1,18 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Check, Download, Dumbbell, Square } from "lucide-react";
-import type { TrainingStatus } from "@/app/api/admin/train/[datasetId]/route";
-import type { TrainState } from "@/lib/training";
-import { Alert, AlertDescription } from "@/components/ui/alert";
+import Link from "next/link";
+import { Check, Cloud, Cpu, Dumbbell, RefreshCw, Square, WifiOff } from "lucide-react";
+import {
+  ColabError,
+  colabProcessJson,
+  type ColabTrainState,
+  type ColabTrainStatusResponse,
+} from "@/lib/colab/client";
+import { COLAB_CHANGE_EVENT, isColabConfigured } from "@/lib/colab/config";
+import type { ExportManifest } from "@/lib/yolo/build";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { Spinner } from "@/components/ui/spinner";
@@ -13,9 +21,9 @@ import { api } from "./ui";
 
 const EPOCHS = [25, 50, 100] as const;
 
-/** Overall 0-100: images 0-10, training 10-95, conversion 95-100. */
+/** Overall 0-100: preparing 0-10, training 10-95, ONNX export 95-100. */
 export function overallPercent(t: { state: string; prepared?: number; total?: number; epoch?: number; epochs?: number }): number {
-  if (t.state === "preparing") return t.total ? Math.min(10, (t.prepared ?? 0) / t.total * 10) : 1;
+  if (t.state === "preparing") return t.total ? Math.min(10, ((t.prepared ?? 0) / t.total) * 10) : 2;
   if (t.state === "training") return 10 + ((t.epoch ?? 0) / (t.epochs || 1)) * 85;
   if (t.state === "exporting") return 97;
   if (t.state === "done") return 100;
@@ -28,9 +36,9 @@ function fmtDuration(ms: number): string {
 }
 
 const STEPS = [
-  { key: "preparing", label: "Download images" },
-  { key: "training", label: "Train" },
-  { key: "exporting", label: "Finish" },
+  { key: "preparing", label: "Prepare Drive data" },
+  { key: "training", label: "Train on Colab GPU" },
+  { key: "exporting", label: "Export ONNX" },
 ] as const;
 
 function Steps({ state }: { state: string }) {
@@ -63,17 +71,25 @@ function Steps({ state }: { state: string }) {
 function Busy({ label, className }: { label: string; className?: string }) {
   return <div role="progressbar" aria-label={label} aria-busy className={`h-2.5 animate-pulse rounded-full bg-primary/50 ${className ?? ""}`} />;
 }
+
 const ACTIVE = new Set(["preparing", "training", "exporting"]);
 
 /**
- * One-click local training: "Set up" once (installs YOLO into .venv), then "Train" with live
- * progress. Calls onModelReady when a new model finishes so the tab loads it.
- * Renders nothing when the app is not running on localhost (training needs this machine).
+ * One-click YOLOv8 GPU training on the connected Google Colab Worker via `POST {colabUrl}/process`.
+ * Saves trained weights, ONNX model, and meta.json directly to Google Drive `models/<datasetId>/`.
  */
 export function TrainCard({
-  datasetId, doneImages, onModelReady, onUnavailable,
-}: { datasetId: string; doneImages: number | null; onModelReady: () => void; onUnavailable: () => void }) {
-  const [status, setStatus] = useState<TrainingStatus | null>(null);
+  datasetId,
+  doneImages,
+  onModelReady,
+}: {
+  datasetId: string;
+  doneImages: number | null;
+  onModelReady: () => void;
+}) {
+  const [configured, setConfigured] = useState(false);
+  const [status, setStatus] = useState<ColabTrainStatusResponse | null>(null);
+  const [checking, setChecking] = useState(true);
   const [epochs, setEpochs] = useState<number>(50);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -83,138 +99,193 @@ export function TrainCard({
   const [clicked, setClicked] = useState<number | null>(null);
 
   const refresh = useCallback(async () => {
-    try {
-      const s = await api<TrainingStatus>(`/api/admin/train/${datasetId}`);
-      setStatus(s);
-      if (!s.allowed) onUnavailable();
-    } catch (e) {
-      setErr((e as Error).message);
+    const hasCfg = isColabConfigured();
+    setConfigured(hasCfg);
+    if (!hasCfg) {
+      setStatus(null);
+      setErr(null);
+      setChecking(false);
+      return;
     }
-  }, [datasetId, onUnavailable]);
+    try {
+      const s = await colabProcessJson<ColabTrainStatusResponse>({
+        action: "train_status",
+        dataset_id: datasetId,
+      });
+      setStatus(s);
+      setErr(null);
+    } catch (e) {
+      setErr(e instanceof ColabError ? e.message : (e as Error).message);
+    } finally {
+      setChecking(false);
+    }
+  }, [datasetId]);
 
-  // eslint-disable-next-line react-hooks/set-state-in-effect -- initial status fetch
-  useEffect(() => { void refresh(); }, [refresh]);
-
-  const running =
-    busy || (status?.allowed === true && (status.setup.job === "running" || ACTIVE.has(status.train.state)));
-
-  const live = busy || (status?.allowed === true && (status.setup.job === "running" || ACTIVE.has(status.train.state)));
   useEffect(() => {
-    if (!live) return;
-    const t = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(t);
-  }, [live]);
+    queueMicrotask(() => void refresh());
+    const onChange = () => {
+      setChecking(true);
+      void refresh();
+    };
+    window.addEventListener(COLAB_CHANGE_EVENT, onChange);
+    return () => window.removeEventListener(COLAB_CHANGE_EVENT, onChange);
+  }, [refresh]);
 
-  // Poll while something is running.
+  const train = status?.train ?? { state: "idle" as const };
+  const active = ACTIVE.has(train.state);
+  const running = busy || active;
+
   useEffect(() => {
     if (!running) return;
-    const t = setInterval(() => void refresh(), 2000);
+    const t = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(t);
-  }, [running, refresh]);
+  }, [running]);
 
-  // A fresh model just finished: hand it to the tester.
-  const trainState = status?.allowed ? status.train.state : null;
+  // Poll Colab Worker while a training job is active.
   useEffect(() => {
-    if (trainState === "done" && prevState.current && prevState.current !== "done") onModelReady();
+    if (!active) return;
+    const t = setInterval(() => void refresh(), 2500);
+    return () => clearInterval(t);
+  }, [active, refresh]);
+
+  // A fresh model just finished: trigger automatic ONNX download in TestPanel.
+  const trainState = status?.train.state ?? null;
+  useEffect(() => {
+    if (trainState === "done" && prevState.current && prevState.current !== "done") {
+      onModelReady();
+    }
     prevState.current = trainState;
   }, [trainState, onModelReady]);
 
-  async function act(action: "setup" | "train" | "stop") {
-    if (action === "stop") setStopping(true);
-    else setBusy(true);
-    if (action === "train") setClicked(Date.now());
+  async function startTraining() {
+    setBusy(true);
+    setClicked(Date.now());
     setErr(null);
     try {
-      const next = await api<TrainingStatus>(`/api/admin/train/${datasetId}`, { method: "POST", body: JSON.stringify({ action, epochs }) });
-      setStatus((cur) => {
-        // A poll may have landed first with fresher progress; keep whichever was updated last.
-        if (cur?.allowed && next.allowed && cur.train.updatedAt && next.train.updatedAt && cur.train.updatedAt > next.train.updatedAt) {
-          return { ...next, train: cur.train };
-        }
-        return next;
-      });
+      const manifest = await api<ExportManifest & { datasetName: string }>(
+        `/api/export/${datasetId}?status=done`,
+      );
+      const next = await colabProcessJson<ColabTrainStatusResponse>(
+        {
+          action: "train",
+          dataset_id: datasetId,
+          epochs,
+          imgsz: 640,
+          base_model: "yolov8n.pt",
+          data_yaml: manifest.dataYaml,
+          entries: manifest.entries,
+        },
+        45_000,
+      );
+      setStatus(next);
     } catch (e) {
-      setErr((e as Error).message);
+      setErr(e instanceof ColabError ? e.message : (e as Error).message);
       void refresh();
     }
     setBusy(false);
-    setStopping(false);
     setClicked(null);
   }
 
-  if (!status) {
+  async function stopTraining() {
+    setStopping(true);
+    setErr(null);
+    try {
+      const next = await colabProcessJson<ColabTrainStatusResponse>({
+        action: "stop_train",
+        dataset_id: datasetId,
+      });
+      setStatus(next);
+    } catch (e) {
+      setErr(e instanceof ColabError ? e.message : (e as Error).message);
+      void refresh();
+    }
+    setStopping(false);
+  }
+
+  if (checking) {
     return (
       <p className="flex items-center gap-2 text-sm text-muted-foreground">
-        <Spinner /> Checking this Mac…
+        <Spinner /> Checking Google Colab Worker…
       </p>
     );
   }
-  if (!status.allowed) return null;
 
-  const { setup, train } = status;
-
-  // Step 1: one-time install.
-  if (!setup.ready) {
+  if (!configured) {
     return (
-      <div className="flex flex-col gap-4 rounded-xl border border-border p-4">
-        <div className="flex flex-col gap-1">
-          <h3 className="font-semibold">One-time setup</h3>
-          <p className="text-sm text-muted-foreground">
-            Installs YOLO on this Mac so it can train. About 1 GB download, a few minutes. You only do this once.
-          </p>
-        </div>
-        {!setup.python ? (
-          <Alert variant="warning">
-            <AlertDescription>
-              Python 3 was not found. Install it from python.org, then reload this page.
-            </AlertDescription>
-          </Alert>
-        ) : setup.job === "running" ? (
-          <div className="flex flex-col gap-2" aria-live="polite">
-            <Busy label="Installing YOLO" />
-            <p className="truncate font-mono text-xs text-muted-foreground">{setup.message || "Installing…"}</p>
-          </div>
-        ) : (
-          <>
-            {setup.job === "error" && (
-              <Alert variant="danger">
-                <AlertDescription className="whitespace-pre-wrap break-words font-mono text-xs">
-                  Setup did not finish (often a slow download). Click Set up again; it resumes.{"\n"}
-                  {setup.message}
-                </AlertDescription>
-              </Alert>
-            )}
-            <Button size="lg" className="w-full sm:w-auto" loading={busy} onClick={() => void act("setup")}>
-              {!busy && <Download aria-hidden />}
-              Set up
-            </Button>
-          </>
-        )}
-      </div>
+      <Alert variant="warning">
+        <AlertTitle className="flex items-center gap-2">
+          <Cloud className="size-4" aria-hidden />
+          Connect Google Colab to train
+        </AlertTitle>
+        <AlertDescription className="flex flex-col items-start gap-3">
+          <span>
+            Training now runs on your Google Colab GPU instead of your local machine. Run{" "}
+            <code className="font-mono text-xs">colab_worker.ipynb</code> in Colab and paste the Cloudflare Tunnel URL + API Token in settings.
+          </span>
+          <Button asChild variant="outline" size="sm">
+            <Link href="/admin/compute">Open Colab Compute Settings</Link>
+          </Button>
+        </AlertDescription>
+      </Alert>
     );
   }
 
-  // Step 2: train.
-  const active = ACTIVE.has(train.state);
+  if (!status && err) {
+    return (
+      <Alert variant="danger">
+        <AlertTitle className="flex items-center gap-2">
+          <WifiOff className="size-4" aria-hidden />
+          Colab Worker unreachable
+        </AlertTitle>
+        <AlertDescription className="flex flex-col items-start gap-3">
+          <span>{err}</span>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" size="sm" onClick={() => void refresh()}>
+              <RefreshCw className="size-3.5" aria-hidden />
+              Retry
+            </Button>
+            <Button asChild variant="ghost" size="sm">
+              <Link href="/admin/compute">Colab Compute Settings</Link>
+            </Button>
+          </div>
+        </AlertDescription>
+      </Alert>
+    );
+  }
 
   return (
     <div className="flex flex-col gap-4 rounded-xl border border-border p-4">
-      <div className="flex flex-col gap-1">
-        <h3 className="font-semibold">Train a model</h3>
-        <p className="text-sm text-muted-foreground">
-          Uses the latest labels ({doneImages ?? "…"} done images) and this Mac&apos;s GPU. No zip needed.
-        </p>
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="flex flex-col gap-1">
+          <h3 className="font-semibold">Train on Google Colab</h3>
+          <p className="text-sm text-muted-foreground">
+            Uses your labeled images in Google Drive ({doneImages ?? "…"} done images) and saves{" "}
+            <code className="font-mono text-xs">best.onnx</code> to Drive <code className="font-mono text-xs">models/</code>.
+          </p>
+        </div>
+        {status?.gpu && (
+          <Badge variant={status.cuda_available ? "success" : "outline"} className="font-mono">
+            <Cpu className="size-3" aria-hidden />
+            {status.gpu}
+          </Badge>
+        )}
       </div>
 
       {active || busy ? (
-        <ActiveRun train={active ? train : { state: "preparing" }} now={now} clicked={clicked} stopping={stopping} onStop={() => void act("stop")} />
+        <ActiveRun
+          train={active ? train : { state: "preparing" }}
+          now={now}
+          clicked={clicked}
+          stopping={stopping}
+          onStop={() => void stopTraining()}
+        />
       ) : (
         <div className="flex flex-col gap-3">
           {train.state === "done" && (
             <Alert variant="success">
               <AlertDescription className="text-foreground">
                 Trained on {train.images ?? "your"} images
-                {train.mAP50 != null && <>, validation mAP50 {(train.mAP50 * 100).toFixed(0)}%</>}. The model is loaded below.
+                {train.mAP50 != null && <>, validation mAP50 {(train.mAP50 * 100).toFixed(0)}%</>}. The ONNX model is saved in Google Drive and loaded below.
                 {(train.images ?? 0) < 100 && (
                   <span className="mt-1 block text-muted-foreground">
                     With under 100 images the score is measured on only a few photos, so the model can still be unsure on new ones.
@@ -244,9 +315,9 @@ export function TrainCard({
                 ))}
               </select>
             </label>
-            <Button size="lg" className="md:h-10" loading={busy} disabled={doneImages === 0} onClick={() => void act("train")}>
+            <Button size="lg" className="md:h-10" loading={busy} disabled={doneImages === 0} onClick={() => void startTraining()}>
               {!busy && <Dumbbell aria-hidden />}
-              {busy ? "Preparing images…" : train.state === "done" ? "Train again" : "Train"}
+              {busy ? "Sending to Colab…" : train.state === "done" ? "Train again" : "Train on Colab"}
             </Button>
           </div>
           {doneImages === 0 && <p className="text-sm text-muted-foreground">Mark some images done in the labeler first.</p>}
@@ -263,25 +334,35 @@ export function TrainCard({
 }
 
 function ActiveRun({
-  train, now, clicked, stopping, onStop,
-}: { train: TrainState; now: number; clicked: number | null; stopping: boolean; onStop: () => void }) {
+  train,
+  now,
+  clicked,
+  stopping,
+  onStop,
+}: {
+  train: ColabTrainState;
+  now: number;
+  clicked: number | null;
+  stopping: boolean;
+  onStop: () => void;
+}) {
   const started = train.startedAt ? Date.parse(train.startedAt) : clicked ?? now;
   const elapsed = now - started;
   const pct = overallPercent(train);
   const epochsDone = train.state === "training" ? train.epoch ?? 0 : 0;
-  // Estimate from the pace of epochs so far (the first epochs include warm-up, so it is rough).
   const perEpoch = epochsDone > 1 ? (now - started) / Math.max(1, epochsDone + 0.5) : null;
   const eta = perEpoch && train.epochs ? perEpoch * (train.epochs - epochsDone) : null;
   const headline =
     train.state === "preparing"
       ? train.total
-        ? `Downloading your images (${train.prepared ?? 0} of ${train.total} files)`
-        : "Getting your labeled images ready…"
+        ? `Preparing Drive dataset (${train.prepared ?? 0} of ${train.total} files)`
+        : "Preparing labeled dataset on Google Colab…"
       : train.state === "exporting"
-        ? "Converting the model for the browser…"
+        ? "Exporting best.onnx to Google Drive…"
         : epochsDone
           ? `Training: epoch ${epochsDone} of ${train.epochs}`
-          : "Starting the trainer…";
+          : "Starting YOLOv8 trainer on Colab…";
+
   return (
     <div className="flex flex-col gap-4" aria-live="polite">
       <Steps state={train.state} />
@@ -299,7 +380,7 @@ function ActiveRun({
         </div>
       </div>
       <div className="flex items-center justify-between gap-2">
-        <span className="text-xs text-muted-foreground">You can leave this page; training keeps running.</span>
+        <span className="text-xs text-muted-foreground">Training continues in Colab even if you leave this page.</span>
         <Button variant="outline" size="lg" className="md:h-9" loading={stopping} onClick={onStop}>
           {!stopping && <Square aria-hidden />}
           Stop

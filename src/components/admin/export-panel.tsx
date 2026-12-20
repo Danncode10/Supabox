@@ -1,9 +1,18 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { Check, Copy, Download, FileText, Folder, RefreshCw } from "lucide-react";
+import Link from "next/link";
+import { Check, Cloud, Copy, Download, FileText, Folder } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
-import type { ExportStatusFilter } from "@/lib/yolo/build";
+import {
+  ColabError,
+  colabProcessJson,
+  EXPORT_TIMEOUT_MS,
+  fetchColabFileBlob,
+  type ColabExportResponse,
+} from "@/lib/colab/client";
+import { isColabConfigured } from "@/lib/colab/config";
+import type { ExportManifest, ExportStatusFilter } from "@/lib/yolo/build";
 import { assignSplits, buildDataYaml } from "@/lib/yolo/split";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -11,6 +20,7 @@ import { Field } from "@/components/ui/field";
 import { Select } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import type { StatusCounts } from "./image-gallery";
+import { api, fmtBytes } from "./ui";
 
 const TRAIN_CMD = "yolo detect train data=data.yaml model=yolov8n.pt epochs=100 imgsz=640";
 
@@ -81,7 +91,10 @@ export function ExportPanel({
   const [val, setVal] = useState("0.2");
   const [test, setTest] = useState("0");
   const [classes, setClasses] = useState<string[] | null>(null);
-  const [started, setStarted] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [stage, setStage] = useState<string | null>(null);
+  const [doneInfo, setDoneInfo] = useState<{ filePath: string; bytes: number; imageCount: number } | null>(null);
+  const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
     let live = true;
@@ -105,17 +118,69 @@ export function ExportPanel({
   const valDir = splits.val > 0 ? "val" : "train";
   const yaml = buildDataYaml(classes ?? [], { test: hasTest, val: valDir });
 
-  const href = `/api/export/${datasetId}?status=${status}&val=${v}&test=${t}`;
   const zipName = `${safeFilename(datasetName)}.zip`;
-  const disabled = !counts || n === 0;
+  const disabled = !counts || n === 0 || busy;
+
+  async function runExport() {
+    if (!isColabConfigured()) {
+      setErr("Colab Worker is not configured. Open Colab Compute Settings and paste your Cloudflare Tunnel URL and API token first.");
+      return;
+    }
+    setBusy(true);
+    setErr(null);
+    setDoneInfo(null);
+    try {
+      setStage("Building YOLO label manifest…");
+      const manifest = await api<ExportManifest & { datasetName: string }>(
+        `/api/export/${datasetId}?status=${status}&val=${v}&test=${t}`,
+      );
+
+      setStage("Packaging YOLOv8 zip on Google Colab…");
+      const res = await colabProcessJson<ColabExportResponse>(
+        {
+          action: "export",
+          dataset_id: datasetId,
+          dataset_name: safeFilename(datasetName),
+          data_yaml: manifest.dataYaml,
+          entries: manifest.entries,
+        },
+        EXPORT_TIMEOUT_MS,
+      );
+
+      setStage("Downloading zip from Google Drive…");
+      const blob = await fetchColabFileBlob("outputs", res.file_path, EXPORT_TIMEOUT_MS);
+      if (!blob) throw new Error("Export completed on Colab, but the zip file could not be downloaded.");
+
+      const objectUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = objectUrl;
+      a.download = res.filename || zipName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000);
+
+      await api(`/api/export/${datasetId}`, { method: "POST" }).catch(() => {});
+      const { scheduleDriveDbSync } = await import("@/lib/colab/sync");
+      scheduleDriveDbSync(100);
+      setDoneInfo({ filePath: res.file_path, bytes: res.bytes, imageCount: res.image_count });
+      onChanged();
+    } catch (e) {
+      setErr(e instanceof ColabError ? e.message : (e as Error).message);
+    } finally {
+      setBusy(false);
+      setStage(null);
+    }
+  }
 
   return (
     <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
       <section aria-labelledby="ex-h" className="flex flex-col gap-6 rounded-xl border border-border bg-card p-4 [box-shadow:var(--inset-highlight),var(--elev-xs)] sm:p-6">
         <div className="flex flex-col gap-1">
-          <h2 id="ex-h" className="text-lg font-semibold tracking-tight">Download YOLOv8 dataset</h2>
+          <h2 id="ex-h" className="text-lg font-semibold tracking-tight">Export YOLOv8 dataset</h2>
           <p className="text-sm text-muted-foreground">
-            One zip with images, one label .txt per image and a data.yaml, ready for Ultralytics.
+            Assembled by your Colab Worker from Google Drive <code className="font-mono text-xs">inputs/</code>, saved to{" "}
+            <code className="font-mono text-xs">outputs/</code>, and downloaded as one ready-to-train zip.
           </p>
         </div>
 
@@ -198,39 +263,33 @@ export function ExportPanel({
           </Alert>
         )}
 
-        <div className="flex flex-col gap-2">
-          {disabled ? (
-            <Button size="lg" disabled className="w-full">
-              <Download aria-hidden />
-              Download YOLOv8 .zip
-            </Button>
-          ) : (
-            <Button asChild size="lg" className="w-full">
-              <a
-                href={href}
-                download={zipName}
-                onClick={() => {
-                  setStarted(true);
-                  setTimeout(onChanged, 15000);
-                }}
-              >
-                <Download aria-hidden />
-                Download YOLOv8 .zip
-              </a>
-            </Button>
-          )}
+        <div className="flex flex-col gap-3">
+          <Button size="lg" disabled={disabled} loading={busy} className="w-full" onClick={() => void runExport()}>
+            {!busy && <Download aria-hidden />}
+            {busy ? stage ?? "Exporting…" : "Export & Download YOLOv8 .zip"}
+          </Button>
           <p className="text-xs text-muted-foreground" aria-live="polite">
-            {started
-              ? "Download started. Large datasets stream for a while; keep this tab open until it finishes."
-              : lastExportedAt
-                ? `Last exported ${new Date(lastExportedAt).toLocaleString("en-US", { dateStyle: "medium", timeStyle: "short" })}`
-                : "Not exported yet. A finished download marks the dataset exported."}
+            {lastExportedAt
+              ? `Last exported ${new Date(lastExportedAt).toLocaleString("en-US", { dateStyle: "medium", timeStyle: "short" })}`
+              : "Not exported yet. A finished export saves a copy in Google Drive outputs/ and marks the dataset exported."}
           </p>
-          {started && (
-            <Button variant="ghost" size="lg" className="self-start md:h-9" onClick={onChanged}>
-              <RefreshCw aria-hidden />
-              Refresh export status
-            </Button>
+          {doneInfo && (
+            <Alert variant="success">
+              <AlertDescription className="text-foreground">
+                Saved <code className="font-mono text-xs">outputs/{doneInfo.filePath}</code> ({fmtBytes(doneInfo.bytes)}, {doneInfo.imageCount} images) on Google Drive and downloaded to your device.
+              </AlertDescription>
+            </Alert>
+          )}
+          {err && (
+            <Alert variant="danger">
+              <AlertDescription className="flex flex-col gap-2">
+                <span>{err}</span>
+                <Link href="/admin/compute" className="inline-flex items-center gap-1.5 font-medium underline underline-offset-2">
+                  <Cloud className="size-3.5" aria-hidden />
+                  Open Colab Compute Settings
+                </Link>
+              </AlertDescription>
+            </Alert>
           )}
         </div>
       </section>
@@ -247,7 +306,7 @@ export function ExportPanel({
             {hasTest && <TreeRow depth={2} dir name="test/" note={`${splits.test}`} />}
             <TreeRow depth={1} dir name="labels/" />
             <TreeRow depth={2} dir name="train/" note={`${splits.train} .txt`} />
-            <TreeRow depth={2} dir name="val/" note={`${splits.val} .txt`} />
+            <TreeRow depth={2} dir name="val/" note={`${splits.val}.txt`} />
             {hasTest && <TreeRow depth={2} dir name="test/" note={`${splits.test} .txt`} />}
           </ul>
           <p className="text-sm text-muted-foreground">
@@ -264,8 +323,8 @@ export function ExportPanel({
         </div>
 
         <div className="flex flex-col gap-2">
-          <h3 className="text-sm font-semibold">Train it</h3>
-          <p className="text-sm text-muted-foreground">Unzip, open a terminal in that folder, then run:</p>
+          <h3 className="text-sm font-semibold">Train manually with Ultralytics</h3>
+          <p className="text-sm text-muted-foreground">Or skip manual commands and click Train in the Testing tab using your Colab GPU:</p>
           <CopyLine text={TRAIN_CMD} />
         </div>
       </section>

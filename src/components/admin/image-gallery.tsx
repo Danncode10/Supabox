@@ -4,8 +4,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { ChevronRight, ImageOff, Plus, RefreshCw, SearchX, Trash2 } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
-import { IMAGE_BUCKET, type ImageStatus } from "@/lib/types";
+import type { ImageStatus } from "@/lib/types";
 import { groupBySection, type SectionGroup } from "@/lib/sections";
+import { colabDeletePaths, ColabError, colabUploadFile } from "@/lib/colab/client";
+import { COLAB_CHANGE_EVENT, isColabConfigured } from "@/lib/colab/config";
 import { forgetSignedUrls, signedUrls } from "@/lib/supabase/signed-urls";
 import { thumbPathOf } from "@/lib/thumbs";
 import { Progress } from "@/components/ui/progress";
@@ -15,7 +17,7 @@ import { EmptyState } from "@/components/ui/empty-state";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 import { api } from "./ui";
-import { CACHE_CONTROL, makeThumb } from "./use-uploader";
+import { makeThumb } from "./use-uploader";
 
 export type StatusCounts = Record<ImageStatus, number>;
 type Filter = "all" | ImageStatus;
@@ -77,52 +79,67 @@ function DeleteButton({ name, onDelete }: { name: string; onDelete: () => Promis
  * otherwise the full image; admins then create the missing thumbnail in the background so the
  * next visit is light.
  */
-function useThumbs(rows: Row[], backfill: boolean) {
+function useThumbs(datasetId: string, rows: Row[], backfill: boolean) {
   const [urls, setUrls] = useState<Record<string, string>>({});
+  const [colabErr, setColabErr] = useState<string | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
   const done = useRef(new Set<string>());
+
+  useEffect(() => {
+    const onColabChange = () => setReloadTick((n) => n + 1);
+    window.addEventListener(COLAB_CHANGE_EVENT, onColabChange);
+    return () => window.removeEventListener(COLAB_CHANGE_EVENT, onColabChange);
+  }, []);
 
   useEffect(() => {
     let live = true;
     void (async () => {
-      const thumbs = await signedUrls(rows.map((r) => thumbPathOf(r.storage_path))).catch(() => ({}) as Record<string, string | null>);
-      const missing = rows.filter((r) => !thumbs[thumbPathOf(r.storage_path)]);
-      const full = missing.length ? await signedUrls(missing.map((r) => r.storage_path)).catch(() => ({}) as Record<string, string | null>) : {};
-      if (!live) return;
-      const next: Record<string, string> = {};
-      for (const r of rows) {
-        const u = thumbs[thumbPathOf(r.storage_path)] ?? full[r.storage_path];
-        if (u) next[r.id] = u;
-      }
-      setUrls((cur) => ({ ...cur, ...next }));
-      if (!backfill) return;
-      const supabase = createClient();
-      for (const r of missing) {
-        const src = full[r.storage_path];
-        if (!live || !src || done.current.has(r.id)) continue;
-        done.current.add(r.id);
-        try {
-          const img = new Image();
-          img.crossOrigin = "anonymous";
-          img.src = src;
-          await img.decode();
-          const blob = await makeThumb(img, img.naturalWidth, img.naturalHeight);
-          if (!blob) continue;
-          const path = thumbPathOf(r.storage_path);
-          const { error } = await supabase.storage
-            .from(IMAGE_BUCKET)
-            .upload(path, blob, { contentType: "image/jpeg", cacheControl: CACHE_CONTROL, upsert: true });
-          if (!error) forgetSignedUrls([path]);
-        } catch {
-          /* leave the full image in place */
+      try {
+        const thumbs = await signedUrls(rows.map((r) => thumbPathOf(r.storage_path)));
+        const missing = rows.filter((r) => !thumbs[thumbPathOf(r.storage_path)]);
+        const full = missing.length ? await signedUrls(missing.map((r) => r.storage_path)) : {};
+        if (!live) return;
+        setColabErr(null);
+        const next: Record<string, string> = {};
+        for (const r of rows) {
+          const u = thumbs[thumbPathOf(r.storage_path)] ?? full[r.storage_path];
+          if (u) next[r.id] = u;
         }
+        setUrls((cur) => ({ ...cur, ...next }));
+        if (!backfill) return;
+        for (const r of missing) {
+          const src = full[r.storage_path];
+          if (!live || !src || done.current.has(r.id)) continue;
+          done.current.add(r.id);
+          try {
+            const img = new Image();
+            img.src = src;
+            await img.decode();
+            const blob = await makeThumb(img, img.naturalWidth, img.naturalHeight);
+            if (!blob) continue;
+            const path = thumbPathOf(r.storage_path);
+            await colabUploadFile({
+              datasetId,
+              path,
+              file: blob,
+              filename: `${r.name}_thumb.jpg`,
+            });
+            forgetSignedUrls([path]);
+          } catch {
+            /* leave the full image in place */
+          }
+        }
+      } catch (e) {
+        if (!live) return;
+        setColabErr(e instanceof ColabError ? e.message : (e as Error).message);
       }
     })();
     return () => {
       live = false;
     };
-  }, [rows, backfill]);
+  }, [datasetId, rows, backfill, reloadTick]);
 
-  return urls;
+  return { urls, colabErr };
 }
 
 function SectionFolder({
@@ -175,43 +192,55 @@ function SectionFolder({
 }
 
 function SectionGrid({ rows, datasetId, canDelete, onRemove }: { rows: Row[]; datasetId: string; canDelete: boolean; onRemove: (r: Row) => Promise<void> }) {
-  const urls = useThumbs(rows, canDelete);
+  const { urls, colabErr } = useThumbs(datasetId, rows, canDelete);
   return (
-    <ul className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
-      {rows.map((r) => {
-        const src = urls[r.id];
-        const st = STATUS_STYLE[r.status];
-        return (
-          <li key={r.id} className="group relative flex flex-col gap-2">
-            <Link
-              href={`/label/${datasetId}?image=${r.id}`}
-              className="relative block aspect-[4/3] overflow-hidden rounded-lg border border-border bg-muted outline-none transition-[border-color] duration-150 hover:border-primary focus-visible:ring-[3px] focus-visible:ring-ring"
-              aria-label={`Open ${r.name} in the labeler (${st.label})`}
-            >
-              {src ? (
-                // Signed private-bucket URLs, cached per tab (lib/supabase/signed-urls) so the browser cache hits.
-                // eslint-disable-next-line @next/next/no-img-element
-                <img src={src} alt="" loading="lazy" decoding="async" className="size-full object-cover" />
-              ) : (
-                <span className="grid size-full place-items-center text-muted-foreground">
-                  <ImageOff className="size-5" aria-hidden />
-                </span>
-              )}
+    <div className="flex flex-col gap-3">
+      {colabErr && (
+        <Alert variant="warning">
+          <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+            <span>{colabErr}</span>
+            <Link href="/admin/compute" className="font-medium underline underline-offset-2">
+              Open Colab Compute Settings
             </Link>
-            <div className="flex min-w-0 items-center gap-2 text-sm">
-              <span aria-hidden className={cn("size-2 shrink-0 rounded-full", st.dot)} />
-              <span className="min-w-0 flex-1 truncate font-mono text-xs">{r.name}</span>
-              <span className="sr-only">{st.label}</span>
-            </div>
-            {canDelete && (
-              <div className="absolute right-2 top-2">
-                <DeleteButton name={r.name} onDelete={() => onRemove(r)} />
+          </AlertDescription>
+        </Alert>
+      )}
+      <ul className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
+        {rows.map((r) => {
+          const src = urls[r.id];
+          const st = STATUS_STYLE[r.status];
+          return (
+            <li key={r.id} className="group relative flex flex-col gap-2">
+              <Link
+                href={`/label/${datasetId}?image=${r.id}`}
+                className="relative block aspect-[4/3] overflow-hidden rounded-lg border border-border bg-muted outline-none transition-[border-color] duration-150 hover:border-primary focus-visible:ring-[3px] focus-visible:ring-ring"
+                aria-label={`Open ${r.name} in the labeler (${st.label})`}
+              >
+                {src ? (
+                  // Object URLs fetched from Google Drive via Colab Worker.
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img src={src} alt="" loading="lazy" decoding="async" className="size-full object-cover" />
+                ) : (
+                  <span className="grid size-full place-items-center text-muted-foreground">
+                    <ImageOff className="size-5" aria-hidden />
+                  </span>
+                )}
+              </Link>
+              <div className="flex min-w-0 items-center gap-2 text-sm">
+                <span aria-hidden className={cn("size-2 shrink-0 rounded-full", st.dot)} />
+                <span className="min-w-0 flex-1 truncate font-mono text-xs">{r.name}</span>
+                <span className="sr-only">{st.label}</span>
               </div>
-            )}
-          </li>
-        );
-      })}
-    </ul>
+              {canDelete && (
+                <div className="absolute right-2 top-2">
+                  <DeleteButton name={r.name} onDelete={() => onRemove(r)} />
+                </div>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
   );
 }
 
@@ -293,6 +322,11 @@ export function ImageGallery({
   async function remove(r: Row) {
     try {
       await api(`/api/admin/images/${r.id}`, { method: "DELETE" });
+      if (isColabConfigured()) {
+        await colabDeletePaths([r.storage_path, thumbPathOf(r.storage_path)]).catch(() => {});
+        const { scheduleDriveDbSync } = await import("@/lib/colab/sync");
+        scheduleDriveDbSync(100);
+      }
       forgetSignedUrls([r.storage_path, thumbPathOf(r.storage_path)]);
       setRows((cur) => cur?.filter((x) => x.id !== r.id) ?? null);
       onChanged();

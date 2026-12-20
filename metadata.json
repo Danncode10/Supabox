@@ -1,0 +1,7 @@
+{
+  "name": "Supabox",
+  "description": "Annotate images, sync datasets and YOLO labels to Google Drive, train YOLOv8 on Google Colab GPUs, and test ONNX models live in the browser.",
+  "requestFramePermissions": [
+    "camera"
+  ]
+}

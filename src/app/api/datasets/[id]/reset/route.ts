@@ -1,14 +1,11 @@
-import { createAdminClient } from "@/lib/supabase/admin";
 import { fail, ok, requireAdmin } from "@/lib/supabase/api";
-import { IMAGE_BUCKET } from "@/lib/types";
-import { thumbPathOf } from "@/lib/thumbs";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
  * POST { deleteClasses?: boolean, newStart?: number, force?: boolean }
- * Calls reset_dataset (admin-checked in SQL, run as the user), then removes the returned
- * storage objects with the service-role client.
+ * Calls reset_dataset (admin-checked in SQL, run as the user) and returns the removed storage paths
+ * so the client can delete the corresponding files from Google Drive via `POST {colabUrl}/process`.
  */
 export async function POST(request: Request, ctx: { params: Promise<{ id: string }> }) {
   const auth = await requireAdmin();
@@ -36,14 +33,5 @@ export async function POST(request: Request, ctx: { params: Promise<{ id: string
   }
 
   const imagePaths = (data as string[] | null) ?? [];
-  const paths = imagePaths.flatMap((p) => [p, thumbPathOf(p)]);
-  const admin = createAdminClient();
-  let removed = 0;
-  for (let i = 0; i < paths.length; i += 100) {
-    const chunk = paths.slice(i, i + 100);
-    const { data: gone, error: rmErr } = await admin.storage.from(IMAGE_BUCKET).remove(chunk);
-    if (rmErr) return fail(500, "storage_cleanup_failed", `Database reset, but storage cleanup failed: ${rmErr.message}`);
-    removed += gone?.length ?? 0;
-  }
-  return ok({ datasetId: id, imagesRemoved: imagePaths.length, objectsRemoved: removed });
+  return ok({ datasetId: id, imagesRemoved: imagePaths.length, imagePaths, objectsRemoved: 0 });
 }

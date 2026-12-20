@@ -33,23 +33,27 @@ export function createSupabaseAdapter(): AnnotatorAdapter {
   async function signedUrl(imageId: string) {
     const p = paths.get(imageId);
     const url = p ? (await signedUrls([p]))[p] : null;
-    if (!url) throw new Error("Could not get a link for this image. It may have been deleted.");
+    if (!url) throw new Error("Could not load this image from Google Drive via your Colab Worker. Check that the tunnel is online and the file exists.");
     return url;
   }
 
-  /** Small thumbs/ previews, falling back to the full image for images uploaded before thumbnails existed. */
+  /** Small thumbs/ previews from Google Drive via Colab, falling back to the full image. */
   async function thumbnailUrls(imageIds: string[]) {
-    const ids = imageIds.filter((id) => paths.has(id));
-    const thumbs = await signedUrls(ids.map((id) => thumbPathOf(paths.get(id)!)));
-    const missing = ids.filter((id) => !thumbs[thumbPathOf(paths.get(id)!)]);
-    const full = missing.length ? await signedUrls(missing.map((id) => paths.get(id)!)) : {};
-    const out: Record<string, string> = {};
-    for (const id of ids) {
-      const p = paths.get(id)!;
-      const u = thumbs[thumbPathOf(p)] ?? full[p];
-      if (u) out[id] = u;
+    try {
+      const ids = imageIds.filter((id) => paths.has(id));
+      const thumbs = await signedUrls(ids.map((id) => thumbPathOf(paths.get(id)!)));
+      const missing = ids.filter((id) => !thumbs[thumbPathOf(paths.get(id)!)]);
+      const full = missing.length ? await signedUrls(missing.map((id) => paths.get(id)!)) : {};
+      const out: Record<string, string> = {};
+      for (const id of ids) {
+        const p = paths.get(id)!;
+        const u = thumbs[thumbPathOf(p)] ?? full[p];
+        if (u) out[id] = u;
+      }
+      return out;
+    } catch {
+      return {};
     }
-    return out;
   }
 
   return {

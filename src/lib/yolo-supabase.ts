@@ -1,7 +1,7 @@
 import "server-only";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
-import { IMAGE_BUCKET, type ClassDef, type ImageRecord, type ImageStatus, type Role } from "@/lib/types";
+import type { ClassDef, ImageRecord, ImageStatus, Role } from "@/lib/types";
 import { registerExportBackend, type ExportBackend } from "@/lib/yolo/backend";
 
 const PAGE = 1000;
@@ -9,7 +9,7 @@ const IN_CHUNK = 100;
 
 async function createSupabaseExportBackend(): Promise<ExportBackend> {
   const supabase = await createClient(); // RLS applies to reads
-  const admin = createAdminClient(); // only after the route verified admin; used for streaming work
+  const admin = createAdminClient(); // only after the route verified admin
 
   return {
     async getCurrentUser() {
@@ -79,9 +79,9 @@ async function createSupabaseExportBackend(): Promise<ExportBackend> {
     },
 
     async downloadImage(storagePath) {
-      const { data, error } = await admin.storage.from(IMAGE_BUCKET).download(storagePath);
-      if (error || !data) throw new Error(error?.message ?? `missing object ${storagePath}`);
-      return new Uint8Array(await data.arrayBuffer());
+      throw new Error(
+        `Supabase Storage is disabled (${storagePath}). Exports and training now fetch images from Google Drive via the Colab Worker.`,
+      );
     },
   };
 }

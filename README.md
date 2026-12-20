@@ -12,7 +12,8 @@
 <p>
   <a href="#self-host-in-15-minutes"><img alt="Self-host" src="https://img.shields.io/badge/self--host-15_minutes-c6f24e?style=flat-square&labelColor=0b0d10"></a>
   <a href="https://nextjs.org"><img alt="Next.js 16" src="https://img.shields.io/badge/Next.js-16-0b0d10?style=flat-square&logo=nextdotjs&logoColor=white"></a>
-  <a href="https://supabase.com"><img alt="Supabase" src="https://img.shields.io/badge/Supabase-Postgres_%2B_Storage-0b0d10?style=flat-square&logo=supabase&logoColor=3ECF8E"></a>
+  <a href="https://supabase.com"><img alt="Supabase" src="https://img.shields.io/badge/Supabase-Postgres_%2B_Auth-0b0d10?style=flat-square&logo=supabase&logoColor=3ECF8E"></a>
+  <a href="https://colab.research.google.com"><img alt="Google Colab" src="https://img.shields.io/badge/Google_Colab-GPU_%2B_Drive-0b0d10?style=flat-square&logo=googlecolab&logoColor=F9AB00"></a>
   <a href="https://docs.ultralytics.com"><img alt="YOLOv8" src="https://img.shields.io/badge/YOLOv8-Ultralytics-0b0d10?style=flat-square"></a>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-0b0d10?style=flat-square"></a>
 </p>
@@ -22,7 +23,7 @@
   &nbsp;&middot;&nbsp;
   <a href="#features"><b>Features</b></a>
   &nbsp;&middot;&nbsp;
-  <a href="#one-click-local-training"><b>Local training</b></a>
+  <a href="#google-colab-compute--drive-storage"><b>Colab worker</b></a>
   &nbsp;&middot;&nbsp;
   <a href="#export-format"><b>Export format</b></a>
   &nbsp;&middot;&nbsp;
@@ -36,9 +37,9 @@
 Training a computer vision model is the easy part. **Getting hundreds of labeled images is the hard part.**
 Most labeling tools keep your images on someone else's servers, and many are painful to use on anything but a desktop.
 
-**Supabox** is a website, so it works on any device with a browser: phone, tablet or laptop. An admin uploads photos, researchers draw bounding boxes with a finger or a mouse, and you get a dataset that Ultralytics YOLO trains on directly. Or skip the export and train on your own GPU with a single click.
+**Supabox** is a website, so it works on any device with a browser: phone, tablet or laptop. Upload photos straight to **Google Drive** via your **Google Colab Worker**, draw bounding boxes with a finger or a mouse (autosaved to Drive as `supabox.json` + standard YOLOv8 `.txt` label files), and train YOLOv8 on a **Colab GPU** with one click.
 
-It runs on **your** Vercel and **your** Supabase, so your images never leave infrastructure you control. Both free tiers are enough to start.
+**No Supabase account or `.env.local` secrets required.** Everything — datasets, images, YOLO `.txt` labels, exported zips, and trained `best.onnx` models — lives in your own Google Drive under `/content/drive/MyDrive/Colab/supabox/`. (Multi-user Supabase Postgres + Auth remains supported optionally if you ever configure those environment variables.)
 
 <br>
 
@@ -84,18 +85,18 @@ It runs on **your** Vercel and **your** Supabase, so your images never leave inf
   </tr>
   <tr>
     <td valign="top">
-      <h4>One-click local training</h4>
-      Creates a Python venv, installs Ultralytics and trains on Apple GPU, CUDA or CPU. Live steps, percent, ETA and a stop button. No terminal.
+      <h4>One-click Google Colab GPU training</h4>
+      Connect your Cloudflare Tunnel URL and API token once per session, then train Ultralytics YOLOv8 on a Colab GPU with live progress, ETA, and a stop button. No local Python needed.
     </td>
     <td valign="top">
       <h4>Live model testing</h4>
-      Runs your trained model in the browser with ONNX Runtime and WebGPU. Test on an uploaded photo or your live camera feed.
+      Loads your trained <code>best.onnx</code> straight from Google Drive and runs it in the browser with ONNX Runtime and WebGPU. Test on an uploaded photo or live camera.
     </td>
   </tr>
   <tr>
     <td valign="top">
-      <h4>Uploads that save space</h4>
-      JPEG, PNG, WebP and iPhone HEIC are converted in the browser to compressed JPEG (max 1280px) with thumbnails, so the free 1 GB lasts.
+      <h4>Google Drive file storage</h4>
+      JPEG, PNG, WebP and iPhone HEIC are converted in the browser to compressed JPEG (max 1280px) with thumbnails and stored under <code>MyDrive/Colab/supabox/</code> — no Supabase Storage bucket required.
     </td>
     <td valign="top">
       <h4>Sections of 50</h4>
@@ -105,174 +106,101 @@ It runs on **your** Vercel and **your** Supabase, so your images never leave inf
   <tr>
     <td valign="top">
       <h4>Roles and security</h4>
-      Admins manage datasets, users and exports; labelers label. Enforced by Postgres Row Level Security and a private storage bucket.
+      Admins manage datasets, users, and exports; labelers label. Enforced by Postgres Row Level Security and Bearer token auth on the Colab FastAPI worker.
     </td>
     <td valign="top">
-      <h4>Built for the free tier</h4>
-      Storage meter, consistent file naming (<code>image_2103</code>, <code>image_2104</code>, ...) and a safe reset after export to start the next batch.
+      <h4>Drive &amp; DB overview</h4>
+      Live Google Drive file browser (<code>inputs/</code>, <code>outputs/</code>, <code>models/</code>), consistent sequential naming (<code>image_2103</code>, <code>image_2104</code>, ...), and safe dataset reset.
     </td>
   </tr>
 </table>
 
 <br>
 
-## Self-host in 15 minutes
+## Quick start (Zero Supabase required)
 
-> **You need:** a free [Supabase](https://supabase.com) account, a free [Vercel](https://vercel.com) account, GitHub and Node.js 20 or newer.
+> **You need:** a Google account (Google Colab + Google Drive) and Node.js 20 or newer. No `.env.local` keys or Supabase project required.
 
 <details open>
-<summary><b>1. Clone and install</b></summary>
+<summary><b>1. Run Supabox</b></summary>
 <br>
 
 ```bash
 git clone https://github.com/Danncode10/Supabox.git
 cd Supabox
 npm install
-cp .env.example .env.local
-```
-
-Fork the repo first if you plan to deploy your own copy to Vercel.
-
-</details>
-
-<details open>
-<summary><b>2. Create a Supabase project and fill in <code>.env.local</code></b></summary>
-<br>
-
-Create a project at [supabase.com/dashboard](https://supabase.com/dashboard), then copy these from **Project Settings**:
-
-| Variable | Where to find it |
-| --- | --- |
-| `NEXT_PUBLIC_SUPABASE_URL` | **Data API** &rarr; Project URL, e.g. `https://<ref>.supabase.co` |
-| `NEXT_PUBLIC_SUPABASE_ANON_KEY` | **API Keys** &rarr; Publishable key (`sb_publishable_...`) or legacy anon key |
-| `SUPABASE_SERVICE_ROLE_KEY` | **API Keys** &rarr; Secret key (`sb_secret_...`) or legacy service_role key. **Server-only, never commit it.** |
-
-</details>
-
-<details open>
-<summary><b>3. Create the database</b></summary>
-<br>
-
-Tables, security policies, functions and the private `images` bucket all live in one migration.
-
-**SQL Editor (easiest):** Dashboard &rarr; SQL Editor &rarr; New query &rarr; paste
-[`supabase/migrations/20261008000000_init_supabox.sql`](supabase/migrations/20261008000000_init_supabox.sql) &rarr; Run.
-
-**Or the CLI:**
-
-```bash
-npx supabase login
-npm run db:link       # pick your project
-npm run db:migrate    # applies supabase/migrations/
-```
-
-</details>
-
-<details open>
-<summary><b>4. Turn off public sign-ups</b></summary>
-<br>
-
-Dashboard &rarr; **Authentication &rarr; Sign In / Providers**: keep **Email** on, turn **Allow new users to sign up** off. Admins create every account.
-
-</details>
-
-<details open>
-<summary><b>5. Make yourself admin</b></summary>
-<br>
-
-Create a user under **Authentication &rarr; Users &rarr; Add user** (tick *Auto Confirm User*), then run:
-
-```sql
-update public.profiles set role = 'admin' where email = 'you@example.com';
-```
-
-After that, add teammates from **Admin &rarr; Users** inside the app.
-
-</details>
-
-<details open>
-<summary><b>6. Run locally</b></summary>
-<br>
-
-```bash
 npm run dev
 ```
 
-Open [localhost:3000](http://localhost:3000). Phones and other devices on the same Wi-Fi can open `http://<your-computer-ip>:3000`.
+Open [localhost:3000](http://localhost:3000) (or deploy straight to Vercel with zero environment variables).
 
 </details>
 
 <details open>
-<summary><b>7. Deploy to Vercel</b></summary>
+<summary><b>2. Launch the Google Colab Worker</b></summary>
 <br>
 
-1. Import your fork at [vercel.com/new](https://vercel.com/new).
-2. Add the same three variables under **Settings &rarr; Environment Variables**.
-3. Deploy and share the URL. Your team can now label from anywhere.
+1. Click **Colab Worker** in the Supabox header (or open **Admin &rarr; Colab Compute**) and click **Download `colab_worker.ipynb`**.
+2. Upload `colab_worker.ipynb` to [Google Colab](https://colab.research.google.com/) (once uploaded, Colab saves a copy in your Google Drive so next time you can just reopen it).
+3. Select **Runtime &rarr; Change runtime type &rarr; T4 GPU** and click **Runtime &rarr; Run all**.
+4. Approve the Google Drive mount prompt. The final cell prints your **Colab Worker URL** (`https://xxx.trycloudflare.com`) and **API Token**.
 
-The deployed site handles uploading, labeling, exporting and testing. Training stays on your own machine.
+</details>
+
+<details open>
+<summary><b>3. Connect, upload, label, and train</b></summary>
+<br>
+
+1. Paste the **Colab Worker URL** and **API Token** into **Colab Compute Settings** and click **Save &amp; Connect**.
+2. Any previous datasets, images, and labels already in `/content/drive/MyDrive/Colab/supabox/` load automatically.
+3. Create a dataset, drop in images (saved straight to Drive `inputs/`), draw bounding boxes (automatically synced to Drive `supabox.json` and `labels/<datasetId>/*.txt`), and click **Start training** to train YOLOv8 on the Colab GPU and test `best.onnx` live in the browser.
+
+</details>
+
+<details>
+<summary><b>Optional: Multi-user Supabase Postgres + Auth mode</b></summary>
+<br>
+
+If you want role-based team accounts backed by Supabase Postgres, set `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, and `SUPABASE_SERVICE_ROLE_KEY` in `.env.local` and apply `supabase/migrations/20261008000000_init_supabox.sql`. Even in Supabase mode, all binary images, zips, and GPU training stay on your Google Colab Worker + Google Drive.
 
 </details>
 
 <br>
 
-## One-click local training
+## Google Colab Compute &amp; Drive Storage
 
-Training needs a GPU and Python, so it only runs when you open Supabox on **localhost** with `npm run dev`. The deployed site never runs Python.
+Supabox does not rely on local machine Python compute or Supabase Storage. All datasets, uploaded images, YOLO `.txt` labels, exported zips, and trained ONNX models live in your Google Drive, served and processed by [`colab_worker.ipynb`](colab_worker.ipynb) (and [`colab_worker.py`](colab_worker.py)).
 
 <table>
   <tr>
-    <td width="25%" valign="top"><b>1. Open</b><br>Run <code>npm run dev</code>, open <code>localhost:3000</code>, pick a dataset and go to <b>Testing</b>.</td>
-    <td width="25%" valign="top"><b>2. Set up once</b><br>Click <b>Set up</b>. Supabox creates <code>.venv/</code> and installs Ultralytics (about 1 GB).</td>
-    <td width="25%" valign="top"><b>3. Train</b><br>Pick Quick (25), Normal (50) or Thorough (100) epochs and click <b>Train</b>.</td>
-    <td width="25%" valign="top"><b>4. Test</b><br>The model loads automatically. Try a photo or your live camera.</td>
+    <td width="25%" valign="top"><b>1. Open in Colab</b><br>Download <code>colab_worker.ipynb</code> from the app, upload to Google Colab, choose <b>T4 GPU</b>, and run all cells.</td>
+    <td width="25%" valign="top"><b>2. Copy credentials</b><br>The notebook mounts Google Drive, reuses your saved Drive <code>.api_token</code>, and prints your Cloudflare Tunnel URL + API Token.</td>
+    <td width="25%" valign="top"><b>3. Connect in Supabox</b><br>Open <b>Colab Worker</b>, paste the URL + API Token, and click <b>Save &amp; Connect</b> to auto-load your Drive datasets.</td>
+    <td width="25%" valign="top"><b>4. Upload, label &amp; train</b><br>Images and YOLO <code>.txt</code> labels save to Drive automatically; training runs on the Colab GPU and exports <code>best.onnx</code>.</td>
   </tr>
 </table>
 
-| Hardware | Device used |
-| --- | --- |
-| Apple Silicon Mac | GPU via MPS |
-| NVIDIA GPU | CUDA |
-| Anything else | CPU (slower, still works) |
-
-Everything is written to gitignored folders: `.venv/` for Python and `models/<dataset-id>/` for the data, training runs, `best.onnx` and `meta.json`.
-Requires `python3` on your PATH. macOS and Linux work out of the box; on Windows, use WSL.
-
-> [!TIP]
-> Few or no boxes when testing? Small datasets (under about 100 images) produce unsure models. Label more varied photos, with different backgrounds, lighting and angles plus some without the object, and train with **Thorough**. When nothing clears the confidence slider, the Testing tab shows the model's strongest guess.
-
-<details>
-<summary><b>Prefer the terminal, Colab or Kaggle?</b></summary>
-<br>
-
-Download the zip from the **Export** tab, then:
-
-```bash
-pip install ultralytics
-unzip MyDataset.zip -d MyDataset && cd MyDataset
-yolo detect train data=data.yaml model=yolov8n.pt epochs=100 imgsz=640
-```
-
-To test a model trained elsewhere in Supabox, export it with `yolo export model=best.pt format=onnx opset=12` and load it with **Use another .onnx file** in the Testing tab.
-
-</details>
-
-<br>
-
-## Local mode (no Supabase)
-
-`npm run dev:local` saves everything in a folder on your computer: no account, no internet, no Docker.
-Open `localhost:3000`, go to **Admin** and click **Choose folder** to load any data folder. `npm run dev` is still the online mode for teams.
+Google Drive folder layout created automatically by the worker:
 
 ```text
-your-folder/
-├── supabox.json              datasets, classes, boxes
-└── my-dataset-1a2b3c4d/
-    ├── raw/                  uploaded images
-    └── trained/              YOLO data, runs, best.onnx
+/content/drive/MyDrive/Colab/supabox/
+├── supabox.json             datasets, classes, image index, and bounding-box database
+├── .api_token               reusable Bearer token (delete to rotate)
+├── inputs/                  uploaded JPEGs and thumbnails (<datasetId>/)
+├── labels/                  auto-synced YOLOv8 .txt label files & classes.txt (<datasetId>/)
+├── outputs/                 exported YOLOv8 .zip archives (<datasetId>/)
+└── models/                  trained best.onnx, meta.json, and YOLO runs (<datasetId>/)
 ```
 
-Local mode has no login, so it only listens on your own computer.
+Worker endpoints exposed over Cloudflare Tunnel:
+
+- `GET /health` — verifies tunnel reachability, GPU availability, Drive mount, and Bearer token validity.
+- `GET /files` — lists all saved `inputs/`, `labels/`, `outputs/`, and `models/` stored in Google Drive.
+- `GET /files/{category}/{path}` — streams an authenticated Drive file to the browser.
+- `POST /process` — handles multipart image uploads (`action=upload`), Drive DB + YOLO label sync (`action=db_load`, `action=db_save`), Drive cleanup (`action=delete`, `action=delete_dataset`), YOLOv8 zip packaging (`action=export`), and GPU training (`action=train`, `action=train_status`, `action=stop_train`).
+
+> [!TIP]
+> Cloudflare Quick Tunnel URLs (`https://xxx.trycloudflare.com`) change whenever a Colab runtime restarts, while your API Token is automatically reused from Google Drive. Re-run `colab_worker.ipynb` and paste the new URL into **Colab Compute Settings** — all your datasets, images, labels, and trained models reappear right where you left off.
 
 <br>
 
@@ -328,8 +256,8 @@ Classes are renumbered to `0..N-1` in index order, so the export always matches 
 <table>
   <tr>
     <td valign="top"><b>App</b><br>Next.js 16 (App Router, Cache Components, Turbopack), React 19, Tailwind CSS 4</td>
-    <td valign="top"><b>Backend</b><br>Supabase Postgres with Row Level Security, Auth, private Storage with signed URLs</td>
-    <td valign="top"><b>Vision</b><br>Ultralytics YOLOv8, onnxruntime-web (WebGPU, WASM fallback), heic-to</td>
+    <td valign="top"><b>Backend</b><br>Supabase Postgres (Row Level Security + Auth) + Google Colab FastAPI Worker &amp; Google Drive</td>
+    <td valign="top"><b>Vision</b><br>Ultralytics YOLOv8 (Colab GPU), onnxruntime-web (WebGPU, WASM fallback), heic-to</td>
   </tr>
 </table>
 
@@ -339,17 +267,18 @@ Classes are renumbered to `0..N-1` in index order, so the export always matches 
 
 ```text
 src/
-├── app/                   routes: /login, /admin, /label, API routes
+├── app/                   routes: /login, /admin, /admin/compute, /label, API routes
 ├── components/
-│   ├── admin/             dashboard, uploader, export, testing, training
+│   ├── admin/             dashboard, colab-settings, uploader, export, testing, training
 │   ├── annotator/         the touch-first labeling workspace
 │   └── ui/                shared UI primitives
 └── lib/
-    ├── supabase/          server and browser clients, signed URL cache
-    ├── yolo/              export builder, YOLOv8 decode and NMS (tested)
-    └── training.ts        local training jobs
-scripts/train_local.py     trains, exports ONNX, reports progress
-supabase/migrations/       the whole database in SQL
+    ├── colab/             Colab Worker config store & HTTP client (/health, /process, /files)
+    ├── supabase/          server and browser Postgres/Auth clients, Colab blob URL cache
+    └── yolo/              export manifest builder, YOLOv8 decode and NMS (tested)
+colab_worker.ipynb         Google Colab notebook (Drive mount + FastAPI + cloudflared)
+colab_worker.py            standalone Python FastAPI worker module
+supabase/migrations/       the database schema & RLS policies in SQL
 ```
 
 </details>
@@ -377,11 +306,11 @@ supabase/migrations/       the whole database in SQL
 
 ## Security
 
-- Row Level Security on every table. Labelers read and label; only admins manage datasets, users and files.
-- The `images` bucket is private. The app serves images through short-lived signed URLs.
+- Row Level Security on every Postgres table. Labelers read and label; only admins manage datasets, users and exports.
+- Every Colab Worker endpoint (`/process`, `/files`) requires a high-entropy `Authorization: Bearer <token>` verified with constant-time comparison.
+- All Google Drive file operations enforce `Path.resolve()` containment inside `/content/drive/MyDrive/Colab/supabox/`.
 - `SUPABASE_SERVICE_ROLE_KEY` is used only in server routes and never reaches the browser.
 - Public sign-up is off. Accounts are created by an admin.
-- Local training refuses to run unless the request comes from `localhost` and the server runs under `npm run dev` (or `npm run start` with `SUPABOX_LOCAL_TRAINING=1`).
 
 More detail in [`docs/SETUP.md`](docs/SETUP.md).
 
@@ -392,31 +321,25 @@ More detail in [`docs/SETUP.md`](docs/SETUP.md).
 <details>
 <summary><b>What devices does it work on?</b></summary>
 <br>
-Any device with a modern browser: phone, tablet or laptop. Open the deployed URL in any browser, sign in and start drawing boxes.
+Any device with a modern browser: phone, tablet or laptop. Open the deployed URL in any browser, sign in, paste the active Colab Worker URL &amp; API Token, and start drawing boxes.
 </details>
 
 <details>
 <summary><b>Is it free?</b></summary>
 <br>
-The software is MIT licensed. Hosting fits within Vercel Hobby and Supabase Free for small and medium datasets: 1 GB of storage holds roughly 3,000 to 5,000 compressed photos.
+The software is MIT licensed. You don't even need a Supabase account — just Google Colab and Google Drive (15 GB free Drive storage and free T4 GPUs), plus optional Vercel Hobby hosting.
 </details>
 
 <details>
-<summary><b>Where are my images stored?</b></summary>
+<summary><b>Where are my images, labels, and trained models stored?</b></summary>
 <br>
-In the private bucket of your own Supabase project. Nothing is sent anywhere else.
+Everything lives in your own Google Drive under <code>/content/drive/MyDrive/Colab/supabox/</code>: <code>supabox.json</code> (dataset/label database), <code>inputs/</code> (images), <code>labels/</code> (YOLO <code>.txt</code> files), <code>outputs/</code> (exported zips), and <code>models/</code> (trained <code>best.onnx</code>).
 </details>
 
 <details>
-<summary><b>I filled the free storage. What now?</b></summary>
+<summary><b>Can I train from the deployed Vercel site?</b></summary>
 <br>
-Export the zip, then use <b>Settings &rarr; Reset dataset</b> to clear the images and boxes and start the next batch.
-</details>
-
-<details>
-<summary><b>Can I train on the Vercel deployment?</b></summary>
-<br>
-No. Training needs Python and a GPU, so it runs on your own computer through localhost. For cloud GPUs, use the export.
+Yes. Because training runs on your Google Colab Worker via Cloudflare Tunnel rather than localhost, you can trigger GPU training and download trained ONNX models from any device.
 </details>
 
 <details>

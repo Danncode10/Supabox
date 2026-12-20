@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Database, LayoutDashboard, Plus, ScanSearch, Users } from "lucide-react";
+import { Cloud, Database, LayoutDashboard, Plus, ScanSearch, Users } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 import type { DatasetStatus } from "@/lib/types";
 import { Badge } from "@/components/ui/badge";
@@ -16,6 +16,7 @@ type Row = { id: string; name: string; status: DatasetStatus };
 
 const NAV = [
   { href: "/admin", label: "Overview", icon: LayoutDashboard, exact: true },
+  { href: "/admin/compute", label: "Colab Compute", icon: Cloud, exact: false },
   { href: "/admin/users", label: "Users", icon: Users, exact: false },
   { href: "/", label: "Labeling home", icon: ScanSearch, exact: true },
 ] as const;

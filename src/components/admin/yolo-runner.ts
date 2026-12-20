@@ -3,22 +3,56 @@
 import type { InferenceSession, Tensor } from "onnxruntime-web";
 import { decodeYolov8, letterbox, toChw, topScore, type Detection } from "@/lib/yolo/detect";
 
-// WASM binaries come from the CDN copy of the exact installed version, so the bundler
-// never has to serve them. Bump together with package.json.
-const ORT_VERSION = "1.29.0";
-const WASM_PATHS = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ORT_VERSION}/dist/`;
+// Serve WASM/MJS binaries same-origin from /api/ort/ so Safari and iframe environments
+// never stall on cross-origin CDN workers or SharedArrayBuffer restrictions.
+const WASM_PATHS = "/api/ort/";
 
 export type Backend = "webgpu" | "wasm";
 
 type Ort = typeof import("onnxruntime-web");
 
-let ortPromise: Promise<Ort> | null = null;
-function loadOrt(): Promise<Ort> {
-  ortPromise ??= import("onnxruntime-web/webgpu").then((ort) => {
-    ort.env.wasm.wasmPaths = WASM_PATHS;
-    return ort as unknown as Ort;
+let ortWebgpuPromise: Promise<Ort> | null = null;
+let ortWasmPromise: Promise<Ort> | null = null;
+
+function configureOrtEnv(ort: Ort) {
+  ort.env.wasm.wasmPaths = WASM_PATHS;
+  // Single-threaded in-main-thread WASM works everywhere (including non-COOP/COEP iframes & Safari).
+  ort.env.wasm.numThreads = 1;
+  ort.env.wasm.proxy = false;
+}
+
+function loadOrtWebgpu(): Promise<Ort> {
+  ortWebgpuPromise ??= import("onnxruntime-web/webgpu").then((mod) => {
+    const ort = mod as unknown as Ort;
+    configureOrtEnv(ort);
+    return ort;
   });
-  return ortPromise;
+  return ortWebgpuPromise;
+}
+
+function loadOrtWasm(): Promise<Ort> {
+  ortWasmPromise ??= import("onnxruntime-web/wasm").then((mod) => {
+    const ort = mod as unknown as Ort;
+    configureOrtEnv(ort);
+    return ort;
+  });
+  return ortWasmPromise;
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`)), ms);
+    promise.then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
 }
 
 /** A loaded YOLOv8 ONNX model running on this device: WebGPU when available, WASM otherwise. */
@@ -40,18 +74,45 @@ export class YoloRunner {
   }
 
   static async create(model: ArrayBuffer, size = 640): Promise<YoloRunner> {
-    const ort = await loadOrt();
-    const bytes = new Uint8Array(model);
-    if ("gpu" in navigator) {
+    const raw = new Uint8Array(model);
+
+    // 1. Try WebGPU first if available, with a strict timeout so stalled adapters fall back to WASM cleanly.
+    if (typeof navigator !== "undefined" && "gpu" in navigator) {
       try {
-        const s = await ort.InferenceSession.create(bytes, { executionProviders: ["webgpu"], graphOptimizationLevel: "all" });
+        const ort = await withTimeout(loadOrtWebgpu(), 10_000, "WebGPU runtime load");
+        // Clone the buffer before passing so a failed WebGPU attempt cannot detach the buffer needed by WASM.
+        const s = await withTimeout(
+          ort.InferenceSession.create(raw.slice(), {
+            executionProviders: ["webgpu"],
+            graphOptimizationLevel: "all",
+          }),
+          8_000,
+          "WebGPU session init",
+        );
         return new YoloRunner(ort, s, "webgpu", size);
       } catch {
-        // No usable adapter or an unsupported op: fall through to WASM.
+        // No usable adapter, unsupported op, or stalled WebGPU init: fall through to WASM.
       }
     }
-    const s = await ort.InferenceSession.create(bytes, { executionProviders: ["wasm"], graphOptimizationLevel: "all" });
-    return new YoloRunner(ort, s, "wasm", size);
+
+    // 2. Reliable single-threaded WASM fallback served same-origin from /api/ort/.
+    try {
+      const ort = await withTimeout(loadOrtWasm(), 20_000, "WASM runtime load");
+      const s = await withTimeout(
+        ort.InferenceSession.create(raw.slice(), {
+          executionProviders: ["wasm"],
+          graphOptimizationLevel: "all",
+        }),
+        30_000,
+        "WASM session init",
+      );
+      return new YoloRunner(ort, s, "wasm", size);
+    } catch (e) {
+      const magic = Array.from(raw.slice(0, 8))
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join(" ");
+      throw new Error(`${(e as Error).message} (${(raw.byteLength / (1024 * 1024)).toFixed(2)} MB, head: ${magic})`);
+    }
   }
 
   /** True while a frame is in flight; live video skips frames instead of queueing them. */

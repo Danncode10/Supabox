@@ -2,7 +2,9 @@
 
 import { useCallback, useRef, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
-import { IMAGE_BUCKET } from "@/lib/types";
+import { colabDeletePaths, colabUploadFile } from "@/lib/colab/client";
+import { isColabConfigured } from "@/lib/colab/config";
+import { forgetSignedUrls } from "@/lib/supabase/signed-urls";
 import { THUMB_SIDE, thumbPathOf } from "@/lib/thumbs";
 import type { UploadUrl } from "@/app/api/admin/upload-urls/route";
 import { api, fmtBytes } from "./ui";
@@ -48,9 +50,6 @@ export async function makeThumb(src: CanvasImageSource, w: number, h: number): P
   return new Promise((res) => c.toBlob((b) => res(b), "image/jpeg", 0.7));
 }
 
-/** Long browser cache for stored images; object paths only get reused after a reset. */
-export const CACHE_CONTROL = "604800";
-
 /** Native decode first (Safari reads HEIC itself); libheif WASM only loads for HEIC the browser can't read. */
 async function decode(file: File): Promise<ImageBitmap> {
   try {
@@ -64,7 +63,7 @@ async function decode(file: File): Promise<ImageBitmap> {
   }
 }
 
-/** Every upload is stored as a JPEG of at most MAX_SIDE px to keep the free-tier bucket small. */
+/** Every upload is stored as a JPEG of at most MAX_SIDE px to keep uploads fast and Drive tidy. */
 async function prepare(file: File): Promise<Prepared> {
   const bmp = await decode(file);
   const scale = Math.min(1, MAX_SIDE / Math.max(bmp.width, bmp.height));
@@ -88,9 +87,9 @@ async function prepare(file: File): Promise<Prepared> {
 }
 
 /**
- * Upload pipeline: client-side conversion to compressed JPEG (HEIC included), then signed upload URLs from
- * /api/admin/upload-urls, upload into the `images` bucket, then insert the `images` row.
- * `onBatch` runs after every batch so galleries can refresh while a long upload runs.
+ * Upload pipeline: client-side conversion to compressed JPEG (HEIC included), allocate sequential
+ * filenames from /api/admin/upload-urls, upload image + thumbnail to Google Drive via
+ * `POST {colabUrl}/process`, then insert the `images` metadata row in Postgres.
  */
 export function useUploader(datasetId: string, onBatch: () => void) {
   const [items, setItems] = useState<UploadItem[]>([]);
@@ -104,6 +103,12 @@ export function useUploader(datasetId: string, onBatch: () => void) {
   const upload = useCallback(
     async (files: File[]) => {
       if (busyRef.current || files.length === 0) return;
+      if (!isColabConfigured()) {
+        setErr("Colab Worker is not configured. Open Admin → Colab Compute and save your Cloudflare Tunnel URL and API token first.");
+        setItems(files.map((f) => ({ name: f.name, state: "error", note: `${f.name}: Colab Worker not configured` })));
+        return;
+      }
+
       busyRef.current = true;
       setBusy(true);
       setErr(null);
@@ -120,12 +125,15 @@ export function useUploader(datasetId: string, onBatch: () => void) {
           });
           if (okIdx.length === 0) continue;
 
-          const urls = await api<UploadUrl[]>("/api/admin/upload-urls", {
+          const slots = await api<UploadUrl[]>("/api/admin/upload-urls", {
             method: "POST",
-            body: JSON.stringify({ datasetId, files: okIdx.map((k) => {
-              const p = prepared[k] as Prepared;
-              return { ext: p.ext, type: p.type };
-            }) }),
+            body: JSON.stringify({
+              datasetId,
+              files: okIdx.map((k) => {
+                const p = prepared[k] as Prepared;
+                return { ext: p.ext, type: p.type };
+              }),
+            }),
           });
 
           let cursor = 0;
@@ -134,25 +142,32 @@ export function useUploader(datasetId: string, onBatch: () => void) {
               const n = cursor++;
               const k = okIdx[n];
               const p = prepared[k] as Prepared;
-              const u = urls[n];
+              const u = slots[n];
+              const tPath = thumbPathOf(u.path);
               try {
-                const { error: upErr } = await supabase.storage.from(IMAGE_BUCKET).uploadToSignedUrl(u.path, u.token, p.blob, { cacheControl: CACHE_CONTROL });
-                if (upErr) throw upErr;
+                await colabUploadFile({
+                  datasetId,
+                  path: u.path,
+                  file: p.blob,
+                  filename: `${u.name}.${p.ext}`,
+                  thumbPath: p.thumb ? tPath : undefined,
+                  thumb: p.thumb,
+                });
+
                 const { error: dbErr } = await supabase.from("images").insert({
-                  dataset_id: datasetId, name: u.name, number: u.number, storage_path: u.path,
-                  width: p.width, height: p.height, bytes: p.blob.size,
+                  dataset_id: datasetId,
+                  name: u.name,
+                  number: u.number,
+                  storage_path: u.path,
+                  width: p.width,
+                  height: p.height,
+                  bytes: p.blob.size,
                 });
                 if (dbErr) {
-                  await supabase.storage.from(IMAGE_BUCKET).remove([u.path]);
+                  await colabDeletePaths([u.path, tPath]).catch(() => {});
                   throw dbErr;
                 }
-                // Best effort: galleries fall back to the full image when a thumbnail is missing.
-                if (p.thumb) {
-                  await supabase.storage
-                    .from(IMAGE_BUCKET)
-                    .upload(thumbPathOf(u.path), p.thumb, { contentType: "image/jpeg", cacheControl: CACHE_CONTROL, upsert: true })
-                    .catch(() => {});
-                }
+                forgetSignedUrls([u.path, tPath]);
                 patch(b + k, { state: "done", note: `${batch[k].name} → ${u.name} (${fmtBytes(p.blob.size)})` });
               } catch (e) {
                 patch(b + k, { state: "error", note: `${batch[k].name}: ${(e as Error).message}` });

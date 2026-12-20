@@ -2,6 +2,10 @@
 
 import { useState } from "react";
 import { AlertTriangle } from "lucide-react";
+import { colabDeletePaths } from "@/lib/colab/client";
+import { isColabConfigured } from "@/lib/colab/config";
+import { forgetSignedUrls } from "@/lib/supabase/signed-urls";
+import { thumbPathOf } from "@/lib/thumbs";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -29,10 +33,21 @@ export function ResetPanel({
     setErr(null);
     setMsg(null);
     try {
-      const r = await api<{ imagesRemoved: number }>(`/api/datasets/${datasetId}/reset`, {
+      const r = await api<{ imagesRemoved: number; imagePaths?: string[] }>(`/api/datasets/${datasetId}/reset`, {
         method: "POST",
         body: JSON.stringify({ deleteClasses, force, newStart: newStart === "" ? undefined : Number(newStart) }),
       });
+      const paths = (r.imagePaths ?? []).flatMap((p) => [p, thumbPathOf(p)]);
+      if (paths.length > 0) {
+        forgetSignedUrls(paths);
+        if (isColabConfigured()) {
+          await colabDeletePaths(paths).catch(() => {});
+        }
+      }
+      if (isColabConfigured()) {
+        const { scheduleDriveDbSync } = await import("@/lib/colab/sync");
+        scheduleDriveDbSync(100);
+      }
       setMsg(`Reset complete: ${r.imagesRemoved} images removed.`);
       setTyped("");
       onChanged();
