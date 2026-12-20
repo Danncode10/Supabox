@@ -4,6 +4,7 @@ import { ArrowRight, Images, Plus, ScanSearch, Settings2, Upload } from "lucide-
 
 import { ColabSettingsDialogButton } from "@/components/admin/colab-settings";
 import { getDatasetSummaries, pctDone, statusVariant, type DatasetSummary } from "@/components/admin/dataset-stats";
+import { RootColabGuide } from "@/components/admin/root-colab-guide";
 import { SignOutButton } from "@/components/admin/sign-out-button";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -11,6 +12,7 @@ import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Progress } from "@/components/ui/progress";
 import { Skeleton } from "@/components/ui/skeleton";
+import { LOCAL_MODE } from "@/lib/local/mode";
 import { createClient } from "@/lib/supabase/server";
 
 function Logo() {
@@ -200,12 +202,13 @@ export default function Home() {
             <Suspense fallback={<Skeleton className="h-12 w-24 rounded-lg md:h-10" />}>
               <AdminEntry />
             </Suspense>
-            <SignOutButton compact />
+            {!LOCAL_MODE && <SignOutButton compact />}
           </div>
         </div>
       </header>
 
       <main className="mx-auto flex w-full max-w-5xl flex-1 flex-col gap-6 px-4 py-8 sm:px-6 md:py-12">
+        <RootColabGuide />
         <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">Datasets</h1>
         <Suspense fallback={<DatasetsSkeleton />}>
           <Datasets />

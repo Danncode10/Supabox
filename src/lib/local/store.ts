@@ -1,17 +1,18 @@
 import "server-only";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { localPath } from "@/lib/local-paths";
 import { LOCAL_USER } from "./mode";
 
 /**
- * Local mode's database: one JSON file, kept in memory and written on every change.
- *
- *   data/
- *     supabox.json            datasets, classes, image list, boxes
- *     <dataset>-<id>/raw/     uploaded images (thumbs/ beside them)
- *     <dataset>-<id>/trained/ YOLO data, runs, best.onnx
+ * Metadata store for Drive/local mode:
+ * - On localhost (`VERCEL !== "1"`): persists in `./data/supabox.json` (single local folder).
+ * - On Vercel / multi-user cloud (`VERCEL === "1"` or explicit workspace ID): isolates every
+ *   browser session by its random `supabox_ws` HttpOnly cookie under `/tmp/supabox-ws/<wsId>/`
+ *   and an isolated per-workspace in-memory Map so different developers NEVER share data.
  */
 export type Row = Record<string, unknown>;
 export const TABLES = ["profiles", "datasets", "classes", "images", "annotations"] as const;
@@ -24,11 +25,51 @@ export class DbError extends Error {
   }
 }
 
+const WS_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const IS_CLOUD_ISOLATED = process.env.VERCEL === "1" || process.env.SUPABOX_ISOLATE_WORKSPACES === "1";
+
+const g = globalThis as typeof globalThis & {
+  __supaboxWorkspaceAls?: AsyncLocalStorage<string>;
+  __supaboxLocalDbs?: Map<string, { root: string; db: Db }>;
+  __supaboxDataRoot?: string;
+};
+
+const workspaceAls = (g.__supaboxWorkspaceAls ??= new AsyncLocalStorage<string>());
+const dbCache = (g.__supaboxLocalDbs ??= new Map<string, { root: string; db: Db }>());
+
+export function isValidWorkspaceId(id: string | undefined | null): id is string {
+  return typeof id === "string" && WS_ID_RE.test(id);
+}
+
+/** Runs `fn` scoped to a specific per-browser workspace ID (used on Vercel / isolated mode). */
+export function runWithWorkspace<T>(workspaceId: string | null | undefined, fn: () => T): T {
+  const safeId = isValidWorkspaceId(workspaceId) ? workspaceId.toLowerCase() : "default";
+  return workspaceAls.run(safeId, fn);
+}
+
+export function currentWorkspaceId(): string {
+  return workspaceAls.getStore() ?? "default";
+}
+
+export function isWorkspaceWarm(workspaceId: string): boolean {
+  const safeId = isValidWorkspaceId(workspaceId) ? workspaceId.toLowerCase() : "default";
+  return dbCache.has(safeId);
+}
+
+export function evictWorkspace(workspaceId: string): void {
+  const safeId = isValidWorkspaceId(workspaceId) ? workspaceId.toLowerCase() : "default";
+  dbCache.delete(safeId);
+}
+
 export function dataRoot(): string {
+  if (IS_CLOUD_ISOLATED) {
+    const ws = currentWorkspaceId();
+    return path.join(os.tmpdir(), "supabox-ws", ws);
+  }
   return g.__supaboxDataRoot ?? (process.env.SUPABOX_DATA_DIR || localPath("data"));
 }
 
-/** Load another folder. On a damaged supabox.json this throws and the current folder stays. */
+/** Load another folder (localhost desktop mode only). */
 export function setDataRoot(dir: string) {
   const before = g.__supaboxDataRoot;
   g.__supaboxDataRoot = dir;
@@ -42,9 +83,6 @@ export function setDataRoot(dir: string) {
 
 const file = () => path.join(dataRoot(), "supabox.json");
 
-// Next bundles routes and pages separately; globalThis keeps one copy for the whole process.
-const g = globalThis as typeof globalThis & { __supaboxLocalDb?: { root: string; db: Db }; __supaboxDataRoot?: string };
-
 function emptyDb(): Db {
   return {
     profiles: [{ id: LOCAL_USER.id, email: LOCAL_USER.email, display_name: "Local", role: "admin", created_at: LOCAL_USER.created_at }],
@@ -57,29 +95,37 @@ function emptyDb(): Db {
 }
 
 export function getDb(): Db {
+  const ws = IS_CLOUD_ISOLATED ? currentWorkspaceId() : "default";
   const root = dataRoot();
-  if (g.__supaboxLocalDb?.root === root) return g.__supaboxLocalDb.db;
+  const cached = dbCache.get(ws);
+  if (cached?.root === root) return cached.db;
   let db: Db;
   try {
     db = { ...emptyDb(), ...(JSON.parse(readFileSync(file(), "utf8")) as Partial<Db>) };
   } catch (e) {
-    // Only a missing file means "new". A damaged file must never be replaced by an empty one.
     if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw new Error(`Cannot read ${file()}: ${(e as Error).message}`);
     db = emptyDb();
   }
-  g.__supaboxLocalDb = { root, db };
+  dbCache.set(ws, { root, db });
   return db;
 }
 
 /** Run a change on a copy, then save it. Nothing is kept if the change or the save fails. */
 export function change<T>(fn: (db: Db) => T): T {
+  const ws = IS_CLOUD_ISOLATED ? currentWorkspaceId() : "default";
+  const root = dataRoot();
   const next = structuredClone(getDb());
   const out = fn(next);
-  mkdirSync(dataRoot(), { recursive: true });
-  const tmp = `${file()}.tmp`;
-  writeFileSync(tmp, JSON.stringify(next, null, 1));
-  renameSync(tmp, file());
-  g.__supaboxLocalDb = { root: dataRoot(), db: next };
+  try {
+    mkdirSync(root, { recursive: true });
+    const tmp = `${file()}.tmp`;
+    writeFileSync(tmp, JSON.stringify(next, null, 1));
+    renameSync(tmp, file());
+  } catch (e) {
+    // On read-only serverless environments outside /tmp, keep in-memory cache (Google Drive holds durable truth).
+    if ((e as NodeJS.ErrnoException).code !== "EROFS") throw e;
+  }
+  dbCache.set(ws, { root, db: next });
   return out;
 }
 

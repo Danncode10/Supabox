@@ -70,6 +70,15 @@ export function saveColabConfig(config: ColabConfig): void {
     /* ignore storage restrictions; memoryConfig preserves session state */
   }
   window.dispatchEvent(new CustomEvent(COLAB_CHANGE_EVENT, { detail: next }));
+  if (!cleanUrl && !cleanToken) {
+    void fetch("/api/colab-session", { method: "DELETE" }).catch(() => {});
+  } else if (cleanUrl && cleanToken) {
+    void fetch("/api/colab-session", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(next),
+    }).catch(() => {});
+  }
 }
 
 export function clearColabConfig(): void {

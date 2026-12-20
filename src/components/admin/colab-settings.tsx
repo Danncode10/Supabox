@@ -276,6 +276,10 @@ export function ColabComputeSettings({ compact = false }: { compact?: boolean })
               Paste the printed <strong className="font-medium text-foreground">Colab Worker URL</strong> and{" "}
               <strong className="font-medium text-foreground">API Token</strong> below — previous datasets and labels in Drive load automatically.
             </li>
+            <li>
+              <strong className="font-medium text-warning">When finished:</strong> click{" "}
+              <strong className="font-medium text-foreground">Runtime → Disconnect and delete runtime</strong> in Colab to save GPU quota and close the tunnel.
+            </li>
           </ol>
         </div>
 

@@ -1,5 +1,6 @@
 import { LOCAL_MODE } from "@/lib/local/mode";
 import { change, getDb, TABLES, type Db, type Row } from "@/lib/local/store";
+import { runInRequestWorkspace } from "@/lib/local/workspace";
 
 function checkOrigin(request: Request): Response | null {
   const origin = request.headers.get("origin");
@@ -17,8 +18,8 @@ function checkOrigin(request: Request): Response | null {
 }
 
 /**
- * GET /api/local-sync -> returns the current Supabox metadata snapshot (`supabox.json`)
- * so the browser can back it up to Google Drive via the Colab Worker.
+ * GET /api/local-sync -> returns the caller's isolated Supabox metadata snapshot (`supabox.json`)
+ * so the browser can back it up to Google Drive via their Colab Worker.
  */
 export async function GET(request: Request) {
   if (!LOCAL_MODE) {
@@ -26,12 +27,12 @@ export async function GET(request: Request) {
   }
   const blocked = checkOrigin(request);
   if (blocked) return blocked;
-  return Response.json({ data: getDb(), error: null });
+  return runInRequestWorkspace(request, () => Response.json({ data: getDb(), error: null }));
 }
 
 /**
- * POST /api/local-sync -> hydrates the local metadata store from a `supabox.json` snapshot
- * fetched from Google Drive (`/content/drive/MyDrive/Colab/supabox/supabox.json`).
+ * POST /api/local-sync -> hydrates the caller's isolated metadata store from a `supabox.json`
+ * snapshot fetched from their Google Drive (`/content/drive/MyDrive/Colab/supabox/supabox.json`).
  */
 export async function POST(request: Request) {
   if (!LOCAL_MODE) {
@@ -52,28 +53,30 @@ export async function POST(request: Request) {
     }
   }
 
-  const hydrated = change((db) => {
-    for (const t of TABLES) {
-      if (t === "profiles") {
-        if (Array.isArray(incoming.profiles) && incoming.profiles.length > 0) {
-          db.profiles = incoming.profiles as Row[];
+  const hydrated = await runInRequestWorkspace(request, () =>
+    change((db) => {
+      for (const t of TABLES) {
+        if (t === "profiles") {
+          if (Array.isArray(incoming.profiles) && incoming.profiles.length > 0) {
+            db.profiles = incoming.profiles as Row[];
+          }
+          continue;
         }
-        continue;
+        if (Array.isArray(incoming[t])) {
+          db[t] = incoming[t] as Row[];
+        }
       }
-      if (Array.isArray(incoming[t])) {
-        db[t] = incoming[t] as Row[];
+      if (incoming.folders && typeof incoming.folders === "object" && !Array.isArray(incoming.folders)) {
+        db.folders = { ...(incoming.folders as Record<string, string>) };
       }
-    }
-    if (incoming.folders && typeof incoming.folders === "object" && !Array.isArray(incoming.folders)) {
-      db.folders = { ...(incoming.folders as Record<string, string>) };
-    }
-    return {
-      datasets: db.datasets.length,
-      classes: db.classes.length,
-      images: db.images.length,
-      annotations: db.annotations.length,
-    };
-  });
+      return {
+        datasets: db.datasets.length,
+        classes: db.classes.length,
+        images: db.images.length,
+        annotations: db.annotations.length,
+      };
+    }),
+  );
 
   return Response.json({ data: hydrated, error: null });
 }
