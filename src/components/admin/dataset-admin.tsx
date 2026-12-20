@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { ArrowLeft, ChevronRight, Download, Images, FlaskConical, ScanSearch, SearchX, Settings, Tags, Type, Upload, X } from "lucide-react";
+import { ArrowLeft, ChevronRight, Download, Images, FlaskConical, ScanSearch, SearchX, Settings, Share2, Tags, Type, Upload, X } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 import type { DatasetStatus, ImageStatus } from "@/lib/types";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -21,6 +21,7 @@ import { ImageGallery, type StatusCounts } from "./image-gallery";
 import { NamingEditor } from "./naming-editor";
 import { RenameDatasetPanel } from "./rename-dataset-panel";
 import { ResetPanel } from "./reset-panel";
+import { SharePanel } from "./share-panel";
 import { TestPanel } from "./test-panel";
 import { UploadDropzone, UploadNote, UploadQueue } from "./uploader";
 import { ACCEPT_ATTR, pickImages, useUploader } from "./use-uploader";
@@ -73,6 +74,7 @@ export function DatasetAdmin({
   const [loadErr, setLoadErr] = useState<string | null>(null);
   const [counts, setCounts] = useState<StatusCounts | null>(null);
   const [classCount, setClassCount] = useState<number | null>(null);
+  const [shareCount, setShareCount] = useState<number | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
   const [tab, setTab] = useState<WorkspaceTab>(initialTab);
   const [showDrop, setShowDrop] = useState(openUpload);
@@ -98,6 +100,12 @@ export function DatasetAdmin({
     ]);
     setCounts(Object.fromEntries(entries) as StatusCounts);
     setClassCount(cls.count ?? 0);
+    fetch(`/api/datasets/${datasetId}/shares`, { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j: { data?: Array<{ active?: boolean }> } | null) => {
+        if (j?.data) setShareCount(j.data.filter((s) => s.active !== false).length);
+      })
+      .catch(() => {});
   }, [datasetId]);
 
   const load = useCallback(async () => {
@@ -240,19 +248,31 @@ export function DatasetAdmin({
               </span>
             </div>
           </div>
-          {empty ? (
-            <Button size="lg" className="w-full sm:w-auto md:h-10" onClick={() => pickerRef.current?.click()} disabled={uploader.busy}>
-              <Upload aria-hidden />
-              Upload images
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+            <Button
+              type="button"
+              variant="outline"
+              size="lg"
+              className="w-full sm:w-auto md:h-10"
+              onClick={() => changeTab("share")}
+            >
+              <Share2 aria-hidden />
+              Share
             </Button>
-          ) : (
-            <Button asChild size="lg" className="w-full sm:w-auto md:h-10">
-              <Link href={`/label/${ds.id}`}>
-                <ScanSearch aria-hidden />
-                Open labeler
-              </Link>
-            </Button>
-          )}
+            {empty ? (
+              <Button size="lg" className="w-full sm:w-auto md:h-10" onClick={() => pickerRef.current?.click()} disabled={uploader.busy}>
+                <Upload aria-hidden />
+                Upload images
+              </Button>
+            ) : (
+              <Button asChild size="lg" className="w-full sm:w-auto md:h-10">
+                <Link href={`/label/${ds.id}`}>
+                  <ScanSearch aria-hidden />
+                  Open labeler
+                </Link>
+              </Button>
+            )}
+          </div>
         </div>
       </div>
 
@@ -280,6 +300,7 @@ export function DatasetAdmin({
               { key: "naming", label: "Naming", icon: Type, n: null },
               { key: "export", label: "Export", icon: Download, n: null },
               { key: "test", label: "Testing", icon: FlaskConical, n: null },
+              { key: "share", label: "Share", icon: Share2, n: shareCount },
               { key: "settings", label: "Settings", icon: Settings, n: null },
             ] as const
           ).map((t) => (
@@ -382,6 +403,10 @@ export function DatasetAdmin({
 
         <TabsContent value="test">
           {tab === "test" && <TestPanel datasetId={ds.id} datasetName={ds.name} doneImages={counts ? counts.done : null} />}
+        </TabsContent>
+
+        <TabsContent value="share">
+          {tab === "share" && <SharePanel datasetId={ds.id} datasetName={ds.name} onCountChange={setShareCount} />}
         </TabsContent>
 
         <TabsContent value="settings" className="flex max-w-2xl flex-col gap-6">

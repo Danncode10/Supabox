@@ -15,7 +15,7 @@ import { LOCAL_USER } from "./mode";
  *   and an isolated per-workspace in-memory Map so different developers NEVER share data.
  */
 export type Row = Record<string, unknown>;
-export const TABLES = ["profiles", "datasets", "classes", "images", "annotations"] as const;
+export const TABLES = ["profiles", "datasets", "classes", "images", "annotations", "dataset_shares"] as const;
 export type Table = (typeof TABLES)[number];
 export type Db = Record<Table, Row[]> & { folders: Record<string, string> };
 
@@ -90,6 +90,7 @@ function emptyDb(): Db {
     classes: [],
     images: [],
     annotations: [],
+    dataset_shares: [],
     folders: {},
   };
 }
@@ -147,6 +148,7 @@ const DEFAULTS: Record<Table, () => Row> = {
   classes: () => ({ color: "#ff5a5f" }),
   images: () => ({ status: "unlabeled", labeled_by: null, labeled_at: null }),
   annotations: () => ({ created_by: null }),
+  dataset_shares: () => ({ role: "tester", active: true }),
 };
 
 function check(db: Db, table: Table, row: Row) {
@@ -177,6 +179,11 @@ function check(db: Db, table: Table, row: Row) {
     parent("classes", "class_id");
     const [x, y, w, h] = ["x", "y", "w", "h"].map((c) => Number(row[c]));
     if (!(x >= 0 && x <= 1 && y >= 0 && y <= 1 && w > 0 && w <= 1 && h > 0 && h <= 1)) bad("box is outside the image");
+  } else if (table === "dataset_shares") {
+    parent("datasets", "dataset_id");
+    if (!String(row.username ?? "").trim()) bad("username is required");
+    if (row.role !== "tester" && row.role !== "labeler") bad("role must be tester or labeler");
+    unique(["dataset_id", "username"]);
   }
 }
 
@@ -211,6 +218,7 @@ export function deleteRows(db: Db, table: Table, rows: Row[]): Row[] {
     db.annotations = db.annotations.filter((a) => !gone.has(a.image_id));
     db.images = db.images.filter((i) => !ids.has(i.dataset_id));
     db.classes = db.classes.filter((c) => !ids.has(c.dataset_id));
+    db.dataset_shares = db.dataset_shares.filter((s) => !ids.has(s.dataset_id));
   } else if (table === "images") {
     db.annotations = db.annotations.filter((a) => !ids.has(a.image_id));
   }

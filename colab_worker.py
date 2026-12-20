@@ -12,6 +12,9 @@ Usage in Colab:
 """
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -22,6 +25,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -74,6 +78,71 @@ API_TOKEN = load_or_create_token()
 # Track active background training subprocesses by dataset_id
 _ACTIVE_PROCS: dict[str, subprocess.Popen[Any]] = {}
 _PROCS_LOCK = threading.Lock()
+_DB_LOCK = threading.Lock()
+SHARE_TOKEN_TTL_SECONDS = 60 * 60 * 24  # 24 hours
+HEX_COLOR_RE = re.compile(r"^#[0-9a-f]{6}$", re.I)
+VALID_IMAGE_STATUSES = ("unlabeled", "in_progress", "done", "skipped")
+
+
+class _RateLimiter:
+    """In-memory sliding-window rate limiter to protect Colab & Drive from spam and brute-force."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._buckets: dict[str, list[float]] = {}
+
+    def check(self, key: str, limit: int, window_seconds: float, detail: str) -> None:
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        with self._lock:
+            hits = [ts for ts in self._buckets.get(key, []) if ts > cutoff]
+            if len(hits) >= limit:
+                retry_after = max(1, int(hits[0] + window_seconds - now))
+                self._buckets[key] = hits
+                raise HTTPException(
+                    status_code=429,
+                    detail=detail,
+                    headers={"Retry-After": str(retry_after)},
+                )
+            hits.append(now)
+            self._buckets[key] = hits
+            # Opportunistic cleanup to keep memory bounded
+            if len(self._buckets) > 2000:
+                stale = [k for k, v in self._buckets.items() if not v or v[-1] <= cutoff]
+                for k in stale[:500]:
+                    self._buckets.pop(k, None)
+
+    def record_failure(self, key: str, limit: int, window_seconds: float) -> None:
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        with self._lock:
+            hits = [ts for ts in self._buckets.get(key, []) if ts > cutoff]
+            hits.append(now)
+            self._buckets[key] = hits
+
+    def is_locked(self, key: str, limit: int, window_seconds: float) -> int:
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        with self._lock:
+            hits = [ts for ts in self._buckets.get(key, []) if ts > cutoff]
+            self._buckets[key] = hits
+            if len(hits) >= limit:
+                return max(1, int(hits[0] + window_seconds - now))
+            return 0
+
+    def reset(self, key: str) -> None:
+        with self._lock:
+            self._buckets.pop(key, None)
+
+
+_RATE_LIMITER = _RateLimiter()
+
+
+def _client_key(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for") or request.headers.get("cf-connecting-ip") or ""
+    if fwd:
+        return fwd.split(",")[0].strip()[:64]
+    return (request.client.host if request.client else "unknown")[:64]
 
 
 # ---------------------------------------------------------------------------
@@ -89,6 +158,130 @@ def verify_token(credentials: HTTPAuthorizationCredentials | None = Depends(_bea
     if not secrets.compare_digest(credentials.credentials, API_TOKEN):
         raise HTTPException(status_code=401, detail="Invalid API token")
     return credentials.credentials
+
+
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _b64url_decode(encoded: str) -> bytes:
+    pad = "=" * (-len(encoded) % 4)
+    return base64.urlsafe_b64decode(encoded + pad)
+
+
+def verify_scrypt_password(password: str, stored_hash: str) -> bool:
+    """Verifies a salted scrypt hash formatted as `scrypt$<salt_hex>$<hash_hex>`."""
+    if not isinstance(password, str) or not isinstance(stored_hash, str):
+        return False
+    parts = stored_hash.split("$")
+    if len(parts) != 3 or parts[0] != "scrypt":
+        return False
+    try:
+        salt = bytes.fromhex(parts[1])
+        expected = bytes.fromhex(parts[2])
+    except ValueError:
+        return False
+    if len(salt) < 8 or len(expected) != 32:
+        return False
+    derived = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
+    return hmac.compare_digest(derived, expected)
+
+
+def sign_share_token(payload: dict[str, Any]) -> str:
+    body = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    sig = hmac.new(API_TOKEN.encode("utf-8"), body.encode("ascii"), hashlib.sha256).digest()
+    return f"{body}.{_b64url_encode(sig)}"
+
+
+def verify_share_token(token: str) -> dict[str, Any] | None:
+    if not token or "." not in token:
+        return None
+    parts = token.split(".")
+    if len(parts) != 2:
+        return None
+    body, sig_b64 = parts
+    expected_sig = hmac.new(API_TOKEN.encode("utf-8"), body.encode("ascii"), hashlib.sha256).digest()
+    try:
+        actual_sig = _b64url_decode(sig_b64)
+        if not hmac.compare_digest(actual_sig, expected_sig):
+            return None
+        payload = json.loads(_b64url_decode(body).decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    exp = payload.get("exp")
+    if not isinstance(exp, (int, float)) or time.time() > exp:
+        return None
+    return payload
+
+
+def load_drive_db() -> dict[str, Any]:
+    db_file = (STORAGE_ROOT / "supabox.json").resolve()
+    if not db_file.is_relative_to(STORAGE_ROOT.resolve()):
+        raise HTTPException(status_code=400, detail="Invalid database path")
+    data = read_json(db_file)
+    if not isinstance(data, dict):
+        return {
+            "profiles": [],
+            "datasets": [],
+            "classes": [],
+            "images": [],
+            "annotations": [],
+            "dataset_shares": [],
+            "folders": {},
+        }
+    for key in ("profiles", "datasets", "classes", "images", "annotations", "dataset_shares"):
+        if not isinstance(data.get(key), list):
+            data[key] = []
+    if not isinstance(data.get("folders"), dict):
+        data["folders"] = {}
+    return data
+
+
+def save_drive_db(db: dict[str, Any]) -> int:
+    db_file = (STORAGE_ROOT / "supabox.json").resolve()
+    if not db_file.is_relative_to(STORAGE_ROOT.resolve()):
+        raise HTTPException(status_code=400, detail="Invalid database path")
+    write_json(db_file, db)
+    return sync_yolo_labels_from_db(db)
+
+
+def require_share_access(
+    dataset_id: str,
+    credentials: HTTPAuthorizationCredentials | None,
+    allowed_roles: tuple[str, ...],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Validates a guest Bearer token, checks role + dataset scope, and confirms the share is still active."""
+    ds_id = validate_dataset_id(dataset_id)
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        raise HTTPException(status_code=401, detail="Sign in required")
+    claims = verify_share_token(credentials.credentials)
+    if not claims:
+        raise HTTPException(status_code=401, detail="Session expired or invalid. Please sign in again.")
+    if str(claims.get("d") or "").lower() != ds_id:
+        raise HTTPException(status_code=403, detail="Access denied for this dataset")
+    role = str(claims.get("r") or "")
+    if role not in allowed_roles:
+        raise HTTPException(status_code=403, detail="Your role does not allow this action")
+
+    db = load_drive_db()
+    sub = str(claims.get("sub") or "")
+    share_row = next(
+        (
+            row
+            for row in db["dataset_shares"]
+            if isinstance(row, dict)
+            and str(row.get("id") or "") == sub
+            and str(row.get("dataset_id") or "").lower() == ds_id
+            and row.get("active", True) is True
+            and str(row.get("role") or "") == role
+        ),
+        None,
+    )
+    if share_row is None:
+        raise HTTPException(status_code=401, detail="Your access was revoked by the dataset owner")
+    return claims, db
 
 
 def safe_resolve(category: str, relative_path: str) -> Path:
@@ -258,7 +451,7 @@ def sync_yolo_labels_from_db(db: dict[str, Any]) -> int:
             img_id = str(img.get("id") or "")
             img_boxes = ann_by_image.get(img_id, [])
             status = str(img.get("status") or "unlabeled")
-            if status != "labeled" and not img_boxes:
+            if status not in ("done", "labeled") and not img_boxes:
                 continue
             raw_name = Path(str(img.get("name") or img_id)).stem
             safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name).strip("_") or img_id
@@ -577,13 +770,46 @@ def stop_training_job(dataset_id: str) -> dict[str, Any]:
     return get_train_status_payload(dataset_id)
 
 
+_MODEL_CACHE_DIR = Path("/tmp/supabox-model-cache")
+_MODEL_CACHE_LOCK = threading.Lock()
+
+
+def warm_local_ssd_copy(target: Path) -> Path:
+    """
+    Copies a Drive-mounted model file once into Colab's fast local /tmp SSD so parallel
+    HTTP Range requests never stall on Google Drive FUSE read latency.
+    """
+    if not DRIVE_MOUNTED or not target.is_file():
+        return target
+    try:
+        st = target.stat()
+        key = hashlib.sha256(f"{target}:{st.st_size}:{int(st.st_mtime)}".encode("utf-8")).hexdigest()[:24]
+        _MODEL_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        cached = _MODEL_CACHE_DIR / f"{key}_{target.name}"
+        if cached.is_file() and cached.stat().st_size == st.st_size:
+            return cached
+        with _MODEL_CACHE_LOCK:
+            if cached.is_file() and cached.stat().st_size == st.st_size:
+                return cached
+            tmp = cached.with_suffix(".tmp")
+            shutil.copyfile(target, tmp)
+            tmp.replace(cached)
+            # Prune old cached copies for this filename to keep /tmp tidy
+            for old in _MODEL_CACHE_DIR.glob(f"*_{target.name}"):
+                if old != cached:
+                    old.unlink(missing_ok=True)
+            return cached
+    except Exception:
+        return target
+
+
 # ---------------------------------------------------------------------------
 # FastAPI application
 # ---------------------------------------------------------------------------
 
-app = FastAPI(title="Supabox Colab Compute Worker", version="1.0.0")
+app = FastAPI(title="Supabox Colab Compute Worker", version="1.2.0")
 
-# Support browser requests from Vercel, AI Studio preview, or localhost using Bearer auth.
+# Support browser requests from Vercel, AI Studio preview, or localhost using Bearer auth + Range downloads.
 allowed_origins_env = os.environ.get("SUPABOX_ALLOWED_ORIGINS", "").strip()
 if allowed_origins_env:
     origins = [o.strip() for o in allowed_origins_env.split(",") if o.strip()]
@@ -592,7 +818,8 @@ if allowed_origins_env:
         allow_origins=origins,
         allow_credentials=False,
         allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type"],
+        allow_headers=["Authorization", "Content-Type", "Range"],
+        expose_headers=["Content-Length", "Content-Range", "Accept-Ranges"],
     )
 else:
     app.add_middleware(
@@ -600,7 +827,8 @@ else:
         allow_origin_regex=r"^https?://.*",
         allow_credentials=False,
         allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type"],
+        allow_headers=["Authorization", "Content-Type", "Range"],
+        expose_headers=["Content-Length", "Content-Range", "Accept-Ranges"],
     )
 
 
@@ -622,6 +850,8 @@ def health(credentials: HTTPAuthorizationCredentials | None = Depends(_bearer)) 
     return {
         "status": "ok",
         "service": "supabox-colab-worker",
+        "version": "1.1.0",
+        "share_api": True,
         "authenticated": authenticated,
         "gpu": gpu_name,
         "cuda_available": cuda_ok,
@@ -677,7 +907,8 @@ def get_file(
     target = safe_resolve(category, file_path)
     if not target.is_file():
         raise HTTPException(status_code=404, detail="File not found")
-    return FileResponse(target, filename=target.name)
+    served = warm_local_ssd_copy(target) if category == "models" else target
+    return FileResponse(served, filename=target.name)
 
 
 @app.post("/process")
@@ -748,10 +979,11 @@ async def process_request(
     action = str(body.get("action") or "")
 
     if action == "db_load":
-        db_file = (STORAGE_ROOT / "supabox.json").resolve()
-        if not db_file.is_relative_to(STORAGE_ROOT.resolve()):
-            raise HTTPException(status_code=400, detail="Invalid database path")
-        data = read_json(db_file)
+        with _DB_LOCK:
+            db_file = (STORAGE_ROOT / "supabox.json").resolve()
+            if not db_file.is_relative_to(STORAGE_ROOT.resolve()):
+                raise HTTPException(status_code=400, detail="Invalid database path")
+            data = read_json(db_file)
         return {
             "ok": True,
             "action": "db_load",
@@ -763,11 +995,8 @@ async def process_request(
         db_payload = body.get("db")
         if not isinstance(db_payload, dict):
             raise HTTPException(status_code=422, detail="db object is required")
-        db_file = (STORAGE_ROOT / "supabox.json").resolve()
-        if not db_file.is_relative_to(STORAGE_ROOT.resolve()):
-            raise HTTPException(status_code=400, detail="Invalid database path")
-        write_json(db_file, db_payload)
-        label_files = sync_yolo_labels_from_db(db_payload)
+        with _DB_LOCK:
+            label_files = save_drive_db(db_payload)
         return {
             "ok": True,
             "action": "db_save",
@@ -869,6 +1098,467 @@ async def process_request(
         return start_training_job(dataset_id, epochs, imgsz, base_model, entries)
 
     raise HTTPException(status_code=400, detail=f"Unknown action: {action}")
+
+
+# ---------------------------------------------------------------------------
+# Role-scoped Guest Share API (Testers & Labelers authenticate without API_TOKEN)
+# ---------------------------------------------------------------------------
+
+
+@app.post("/share/login")
+async def share_login(request: Request) -> dict[str, Any]:
+    """Authenticates an invited Tester or Labeler against salted scrypt hashes in supabox.json."""
+    client_ip = _client_key(request)
+    _RATE_LIMITER.check(
+        f"login-ip:{client_ip}",
+        limit=15,
+        window_seconds=60,
+        detail="Too many sign-in attempts. Please wait a minute and try again.",
+    )
+
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON body")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="JSON body must be an object")
+
+    ds_id = validate_dataset_id(body.get("dataset_id"))
+    username = str(body.get("username") or "").strip().lower()
+    password = str(body.get("password") or "")
+    if not username or not password:
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    fail_key = f"login-fail:{client_ip}:{ds_id}:{username}"
+    lock_secs = _RATE_LIMITER.is_locked(fail_key, limit=5, window_seconds=300)
+    if lock_secs > 0:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many failed sign-in attempts. Try again in {lock_secs}s.",
+            headers={"Retry-After": str(lock_secs)},
+        )
+
+    with _DB_LOCK:
+        db = load_drive_db()
+
+    dataset = next(
+        (d for d in db["datasets"] if isinstance(d, dict) and str(d.get("id") or "").lower() == ds_id),
+        None,
+    )
+    if dataset is None:
+        _RATE_LIMITER.record_failure(fail_key, limit=5, window_seconds=300)
+        time.sleep(0.15)
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    share_row = next(
+        (
+            row
+            for row in db["dataset_shares"]
+            if isinstance(row, dict)
+            and str(row.get("dataset_id") or "").lower() == ds_id
+            and str(row.get("username") or "").strip().lower() == username
+            and row.get("active", True) is True
+        ),
+        None,
+    )
+    if share_row is None or not verify_scrypt_password(password, str(share_row.get("password_hash") or "")):
+        _RATE_LIMITER.record_failure(fail_key, limit=5, window_seconds=300)
+        time.sleep(0.15)
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    _RATE_LIMITER.reset(fail_key)
+
+    role = str(share_row.get("role") or "tester")
+    if role not in ("tester", "labeler"):
+        role = "tester"
+
+    now = int(time.time())
+    token = sign_share_token(
+        {
+            "sub": str(share_row["id"]),
+            "u": str(share_row["username"]),
+            "d": ds_id,
+            "r": role,
+            "iat": now,
+            "exp": now + SHARE_TOKEN_TTL_SECONDS,
+        }
+    )
+    return {
+        "ok": True,
+        "token": token,
+        "user": {
+            "id": str(share_row["id"]),
+            "username": str(share_row["username"]),
+            "role": role,
+        },
+        "dataset": {
+            "id": ds_id,
+            "name": str(dataset.get("name") or "Shared dataset"),
+            "status": str(dataset.get("status") or "active"),
+        },
+    }
+
+
+@app.get("/share/{dataset_id}/dataset")
+def share_dataset_info(
+    dataset_id: str,
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
+) -> dict[str, Any]:
+    """Returns role-scoped dataset metadata (testers see classes & model; labelers also see images & boxes)."""
+    claims, db = require_share_access(dataset_id, credentials, ("tester", "labeler"))
+    ds_id = validate_dataset_id(dataset_id)
+    role = str(claims["r"])
+
+    dataset = next(
+        (d for d in db["datasets"] if isinstance(d, dict) and str(d.get("id") or "").lower() == ds_id),
+        None,
+    )
+    if dataset is None:
+        raise HTTPException(status_code=404, detail="Dataset not found")
+
+    classes = sorted(
+        [c for c in db["classes"] if isinstance(c, dict) and str(c.get("dataset_id") or "").lower() == ds_id],
+        key=lambda c: int(c.get("idx", 0)) if isinstance(c.get("idx"), (int, float)) else 0,
+    )
+    train_status = get_train_status_payload(ds_id)
+
+    payload: dict[str, Any] = {
+        "ok": True,
+        "role": role,
+        "username": str(claims["u"]),
+        "gpu": train_status["gpu"],
+        "cuda_available": train_status["cuda_available"],
+        "drive_mounted": DRIVE_MOUNTED,
+        "dataset": {
+            "id": ds_id,
+            "name": str(dataset.get("name") or "Shared dataset"),
+            "status": str(dataset.get("status") or "active"),
+            "name_prefix": str(dataset.get("name_prefix") or "image"),
+            "next_number": int(dataset.get("next_number") or 1),
+            "number_pad": int(dataset.get("number_pad") or 0),
+        },
+        "classes": [
+            {
+                "id": str(c.get("id") or ""),
+                "dataset_id": ds_id,
+                "name": str(c.get("name") or ""),
+                "idx": int(c.get("idx", i)),
+                "color": str(c.get("color") or "#ff5a5f"),
+            }
+            for i, c in enumerate(classes)
+        ],
+        "model": train_status["model"],
+    }
+
+    if role == "labeler":
+        images = sorted(
+            [img for img in db["images"] if isinstance(img, dict) and str(img.get("dataset_id") or "").lower() == ds_id],
+            key=lambda img: int(img.get("number", 0)) if isinstance(img.get("number"), (int, float)) else 0,
+        )
+        img_ids = {str(img.get("id") or "") for img in images}
+        annotations = [
+            a for a in db["annotations"] if isinstance(a, dict) and str(a.get("image_id") or "") in img_ids
+        ]
+        payload["images"] = images
+        payload["annotations"] = annotations
+
+    return payload
+
+
+@app.get("/share/{dataset_id}/model")
+def share_get_model(
+    dataset_id: str,
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
+) -> FileResponse:
+    """Streams the trained best.onnx model (from local SSD cache when on Drive) for authorized Testers and Labelers."""
+    require_share_access(dataset_id, credentials, ("tester", "labeler"))
+    ds_id = validate_dataset_id(dataset_id)
+    target = safe_resolve("models", f"{ds_id}/best.onnx")
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="No trained model found for this dataset yet")
+    served = warm_local_ssd_copy(target)
+    return FileResponse(served, filename="best.onnx")
+
+
+@app.get("/share/{dataset_id}/file/{file_path:path}")
+def share_get_image_file(
+    dataset_id: str,
+    file_path: str,
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
+) -> FileResponse:
+    """Streams an image or thumbnail strictly within this dataset's inputs/ folder (Labelers only)."""
+    require_share_access(dataset_id, credentials, ("labeler",))
+    ds_id = validate_dataset_id(dataset_id)
+    cleaned = file_path.strip().lstrip("/").replace("\\", "/")
+    if not cleaned.lower().startswith(f"{ds_id}/"):
+        raise HTTPException(status_code=403, detail="File does not belong to this dataset")
+    ds_base = safe_resolve("inputs", ds_id)
+    target = safe_resolve("inputs", cleaned)
+    if not target.is_relative_to(ds_base):
+        raise HTTPException(status_code=403, detail="Path escapes dataset directory")
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="Image not found")
+    return FileResponse(target, filename=target.name)
+
+
+@app.post("/share/{dataset_id}/upload")
+async def share_upload_image(
+    dataset_id: str,
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
+) -> dict[str, Any]:
+    """Uploads an image + optional thumbnail into the shared dataset and registers it in supabox.json (Labelers only)."""
+    claims, _ = require_share_access(dataset_id, credentials, ("labeler",))
+    ds_id = validate_dataset_id(dataset_id)
+    _RATE_LIMITER.check(
+        f"upload-min:{claims['sub']}",
+        limit=30,
+        window_seconds=60,
+        detail="Upload limit reached (30 images/min). Pause briefly before uploading more.",
+    )
+    _RATE_LIMITER.check(
+        f"upload-hr:{claims['sub']}",
+        limit=200,
+        window_seconds=3600,
+        detail="Hourly guest upload limit reached (200 images/hour).",
+    )
+
+    form = await request.form()
+    upload = form.get("file")
+    if upload is None or not hasattr(upload, "read"):
+        raise HTTPException(status_code=422, detail="file is required")
+
+    raw_bytes = await upload.read()
+    if len(raw_bytes) == 0:
+        raise HTTPException(status_code=422, detail="Empty image upload")
+    if len(raw_bytes) > 25 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Image exceeds 25 MB limit")
+
+    try:
+        width = max(1, min(20000, int(form.get("width") or 1)))
+        height = max(1, min(20000, int(form.get("height") or 1)))
+    except (TypeError, ValueError):
+        width, height = 1, 1
+
+    thumb = form.get("thumb")
+    thumb_bytes = await thumb.read() if (thumb is not None and hasattr(thumb, "read")) else None
+
+    with _DB_LOCK:
+        db = load_drive_db()
+        dataset = next(
+            (d for d in db["datasets"] if isinstance(d, dict) and str(d.get("id") or "").lower() == ds_id),
+            None,
+        )
+        if dataset is None:
+            raise HTTPException(status_code=404, detail="Dataset not found")
+
+        prefix = str(dataset.get("name_prefix") or "image")
+        pad = max(0, int(dataset.get("number_pad") or 0))
+        num = max(1, int(dataset.get("next_number") or 1))
+        existing_names = {
+            str(i.get("name") or "")
+            for i in db["images"]
+            if isinstance(i, dict) and str(i.get("dataset_id") or "").lower() == ds_id
+        }
+        while True:
+            num_str = str(num).zfill(pad) if pad > 0 else str(num)
+            name = f"{prefix}_{num_str}"
+            if name not in existing_names:
+                break
+            num += 1
+
+        rel_path = f"{ds_id}/{name}.jpg"
+        thumb_rel = f"{ds_id}/_thumbs/{name}.jpg"
+        dest = safe_resolve("inputs", rel_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(raw_bytes)
+
+        if thumb_bytes:
+            thumb_dest = safe_resolve("inputs", thumb_rel)
+            thumb_dest.parent.mkdir(parents=True, exist_ok=True)
+            thumb_dest.write_bytes(thumb_bytes)
+
+        dataset["next_number"] = num + 1
+        img_row = {
+            "id": str(uuid.uuid4()),
+            "dataset_id": ds_id,
+            "name": name,
+            "number": num,
+            "storage_path": rel_path,
+            "width": width,
+            "height": height,
+            "bytes": len(raw_bytes),
+            "status": "unlabeled",
+            "labeled_by": None,
+            "labeled_at": None,
+            "uploaded_by": f"guest:{claims['u']}",
+            "created_at": iso_now(),
+        }
+        db["images"].append(img_row)
+        save_drive_db(db)
+
+    return {"ok": True, "image": img_row}
+
+
+@app.post("/share/{dataset_id}/classes")
+async def share_add_class(
+    dataset_id: str,
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
+) -> dict[str, Any]:
+    """Adds a new class to the shared dataset (Labelers only)."""
+    claims, _ = require_share_access(dataset_id, credentials, ("labeler",))
+    ds_id = validate_dataset_id(dataset_id)
+    _RATE_LIMITER.check(
+        f"class-add:{claims['sub']}",
+        limit=15,
+        window_seconds=600,
+        detail="Too many classes added recently. Please wait a few minutes.",
+    )
+
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON body")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="JSON body must be an object")
+
+    name = str(body.get("name") or "").strip()
+    color = str(body.get("color") or "#ff5a5f").strip()
+    if not name or len(name) > 64:
+        raise HTTPException(status_code=422, detail="Class name must be 1 to 64 characters")
+    if not HEX_COLOR_RE.match(color):
+        color = "#ff5a5f"
+
+    with _DB_LOCK:
+        db = load_drive_db()
+        ds_classes = [
+            c for c in db["classes"] if isinstance(c, dict) and str(c.get("dataset_id") or "").lower() == ds_id
+        ]
+        if len(ds_classes) >= 100:
+            raise HTTPException(status_code=422, detail="Dataset reached the 100-class limit")
+        if any(str(c.get("name") or "").strip().lower() == name.lower() for c in ds_classes):
+            raise HTTPException(status_code=409, detail=f'Class "{name}" already exists')
+        next_idx = max((int(c.get("idx", -1)) for c in ds_classes), default=-1) + 1
+        cls_row = {
+            "id": str(uuid.uuid4()),
+            "dataset_id": ds_id,
+            "name": name,
+            "idx": next_idx,
+            "color": color,
+            "created_at": iso_now(),
+        }
+        db["classes"].append(cls_row)
+        save_drive_db(db)
+
+    return {"ok": True, "class": cls_row}
+
+
+@app.post("/share/{dataset_id}/annotations")
+async def share_save_annotations(
+    dataset_id: str,
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
+) -> dict[str, Any]:
+    """Saves bounding boxes and/or status for an image in the shared dataset (Labelers only)."""
+    claims, _ = require_share_access(dataset_id, credentials, ("labeler",))
+    ds_id = validate_dataset_id(dataset_id)
+    _RATE_LIMITER.check(
+        f"ann-save:{claims['sub']}",
+        limit=120,
+        window_seconds=60,
+        detail="Too many rapid saves. Please slow down briefly.",
+    )
+
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON body")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="JSON body must be an object")
+
+    image_id = str(body.get("image_id") or "").strip()
+    if not UUID_RE.match(image_id):
+        raise HTTPException(status_code=422, detail="Valid image_id is required")
+
+    with _DB_LOCK:
+        db = load_drive_db()
+        img_row = next(
+            (
+                i
+                for i in db["images"]
+                if isinstance(i, dict)
+                and str(i.get("id") or "") == image_id
+                and str(i.get("dataset_id") or "").lower() == ds_id
+            ),
+            None,
+        )
+        if img_row is None:
+            raise HTTPException(status_code=404, detail="Image not found in this dataset")
+
+        valid_class_ids = {
+            str(c.get("id") or "")
+            for c in db["classes"]
+            if isinstance(c, dict) and str(c.get("dataset_id") or "").lower() == ds_id
+        }
+
+        if "boxes" in body:
+            raw_boxes = body.get("boxes")
+            if not isinstance(raw_boxes, list):
+                raise HTTPException(status_code=422, detail="boxes must be a list")
+            cleaned_boxes: list[dict[str, Any]] = []
+            now_iso = iso_now()
+            for b in raw_boxes:
+                if not isinstance(b, dict):
+                    continue
+                cid = str(b.get("class_id") or b.get("classId") or "")
+                if cid not in valid_class_ids:
+                    raise HTTPException(status_code=422, detail="Invalid class_id for this dataset")
+                try:
+                    x = float(b["x"])
+                    y = float(b["y"])
+                    w = float(b["w"])
+                    h = float(b["h"])
+                except (KeyError, TypeError, ValueError):
+                    raise HTTPException(status_code=422, detail="Invalid box coordinates")
+                if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0 and 0.0 < w <= 1.0 and 0.0 < h <= 1.0):
+                    raise HTTPException(status_code=422, detail="Box coordinates out of range")
+                bid = str(b.get("id") or "")
+                cleaned_boxes.append(
+                    {
+                        "id": bid if UUID_RE.match(bid) else str(uuid.uuid4()),
+                        "image_id": image_id,
+                        "class_id": cid,
+                        "x": x,
+                        "y": y,
+                        "w": w,
+                        "h": h,
+                        "created_by": f"guest:{claims['u']}",
+                        "created_at": now_iso,
+                    }
+                )
+            db["annotations"] = [
+                a for a in db["annotations"] if not (isinstance(a, dict) and str(a.get("image_id") or "") == image_id)
+            ]
+            db["annotations"].extend(cleaned_boxes)
+            if cleaned_boxes and img_row.get("status") == "unlabeled":
+                img_row["status"] = "in_progress"
+
+        if "status" in body and body["status"] is not None:
+            status = str(body["status"])
+            if status not in VALID_IMAGE_STATUSES:
+                raise HTTPException(status_code=422, detail="Invalid image status")
+            img_row["status"] = status
+            if status in ("done", "skipped"):
+                img_row["labeled_by"] = f"guest:{claims['u']}"
+                img_row["labeled_at"] = iso_now()
+            elif status == "unlabeled":
+                img_row["labeled_by"] = None
+                img_row["labeled_at"] = None
+
+        save_drive_db(db)
+
+    return {"ok": True, "image": img_row}
 
 
 # ---------------------------------------------------------------------------

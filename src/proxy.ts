@@ -3,7 +3,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { LOCAL_MODE } from "@/lib/local/mode";
 import { SUPABASE_ANON_KEY, SUPABASE_URL } from "@/lib/supabase/env";
 
-const PUBLIC_PREFIXES = ["/login", "/auth"];
+const PUBLIC_PREFIXES = ["/login", "/auth", "/share", "/api/share"];
 
 /** Session refresh + optimistic route guards. Real authorization is RLS + route handler checks. */
 export async function proxy(request: NextRequest) {

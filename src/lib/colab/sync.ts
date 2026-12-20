@@ -10,6 +10,7 @@ export interface DriveDbSnapshot {
   classes?: unknown[];
   images?: unknown[];
   annotations?: unknown[];
+  dataset_shares?: unknown[];
   folders?: Record<string, string>;
 }
 

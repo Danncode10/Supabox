@@ -25,6 +25,8 @@ export class ColabError extends Error {
 export interface ColabHealthResponse {
   status: string;
   service?: string;
+  version?: string;
+  share_api?: boolean;
   authenticated?: boolean;
   gpu?: string;
   cuda_available?: boolean;
@@ -245,57 +247,6 @@ export async function listColabFiles(
   return (await res.json()) as ColabFilesResponse;
 }
 
-async function readResponseWithProgress(
-  res: Response,
-  stallTimeoutMs: number,
-  onProgress?: (loaded: number, total: number) => void,
-  signal?: AbortSignal,
-): Promise<ArrayBuffer> {
-  const total = Number(res.headers.get("content-length") || 0);
-  if (!res.body) {
-    const buf = await res.arrayBuffer();
-    onProgress?.(buf.byteLength, total || buf.byteLength);
-    return buf;
-  }
-
-  const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let loaded = 0;
-
-  while (true) {
-    if (signal?.aborted) {
-      await reader.cancel().catch(() => {});
-      throw new ColabError("timeout", "Download cancelled.");
-    }
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const next = await Promise.race([
-      reader.read(),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          void reader.cancel().catch(() => {});
-          reject(new ColabError("timeout", `Download stalled for ${Math.round(stallTimeoutMs / 1000)}s.`));
-        }, stallTimeoutMs);
-      }),
-    ]).finally(() => {
-      if (timer) clearTimeout(timer);
-    });
-
-    if (next.done) break;
-    if (next.value) {
-      chunks.push(next.value);
-      loaded += next.value.byteLength;
-      onProgress?.(loaded, total);
-    }
-  }
-
-  const out = new Uint8Array(loaded);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return out.buffer;
-}
 
 /** Downloads a stored file from Google Drive via GET {colabUrl}/files/{category}/{path}. */
 export async function fetchColabFileBlob(
@@ -321,38 +272,19 @@ export async function fetchColabFileBlob(
   return await res.blob();
 }
 
-function validateOnnxBuffer(buf: ArrayBuffer, expectedBytes?: number): ArrayBuffer {
-  if (buf.byteLength === 0) {
-    throw new ColabError("http_error", "Downloaded best.onnx was empty (0 bytes).");
-  }
-  const head = new Uint8Array(buf, 0, Math.min(64, buf.byteLength));
-  // Detect accidental HTML / JSON error pages returned as 200 OK
-  const firstNonSpace = head.find((b) => b !== 0x20 && b !== 0x09 && b !== 0x0a && b !== 0x0d);
-  if (firstNonSpace === 0x3c /* '<' */ || firstNonSpace === 0x7b /* '{' */) {
-    const preview = new TextDecoder().decode(head).replace(/\s+/g, " ").trim();
-    throw new ColabError("http_error", `Expected ONNX binary but received text response: ${preview}`);
-  }
-  if (expectedBytes && expectedBytes > 0 && buf.byteLength !== expectedBytes) {
-    throw new ColabError(
-      "http_error",
-      `Incomplete ONNX download: got ${(buf.byteLength / (1024 * 1024)).toFixed(2)} MB of ${(expectedBytes / (1024 * 1024)).toFixed(2)} MB.`,
-    );
-  }
-  return buf;
-}
-
-const CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB chunks avoid Cloudflare Quick Tunnel stream truncation
 
 /**
- * Downloads a trained ONNX model reliably via the same-origin `/api/colab-model` streaming relay
- * in verified 2 MB HTTP Range chunks (falling back to single-stream download if Range is unsupported).
+ * Downloads a trained ONNX model fast using browser Cache API + 4x parallel 1 MB streaming Range chunks
+ * (direct to Colab first, with automatic fallback to the same-origin `/api/colab-model` relay).
  * Verifies exact byte length so truncated downloads never reach ONNX Runtime.
  */
 export async function fetchColabModelBuffer(
   relativePath: string,
   opts?: {
     expectedBytes?: number;
-    onProgress?: (loaded: number, total: number, viaProxy: boolean) => void;
+    updatedAt?: string;
+    bypassCache?: boolean;
+    onProgress?: (loaded: number, total: number, viaProxy: boolean, meta?: { mbps: number; fromCache?: boolean }) => void;
     signal?: AbortSignal;
   },
   override?: Partial<ColabConfig>,
@@ -360,98 +292,52 @@ export async function fetchColabModelBuffer(
   const { url, token } = resolveConfig(override);
   assertAuthHeader(token);
   const expectedBytes = opts?.expectedBytes ?? 0;
-
-  // Use 2 MB Range chunks via /api/colab-model whenever total size is known (> 2 MB).
-  // FastAPI FileResponse supports HTTP Range natively, and small chunks never stall or truncate on Cloudflare Tunnel.
-  if (expectedBytes > CHUNK_SIZE && url.startsWith("https://") && url.includes(".trycloudflare.com")) {
-    const assembled = new Uint8Array(expectedBytes);
-    let offset = 0;
-
-    while (offset < expectedBytes) {
-      if (opts?.signal?.aborted) throw new ColabError("timeout", "Download cancelled.");
-      const end = Math.min(expectedBytes - 1, offset + CHUNK_SIZE - 1);
-      const wantLen = end - offset + 1;
-
-      let chunkBuf: ArrayBuffer | null = null;
-      let lastErr: unknown = null;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        try {
-          const res = await fetch("/api/colab-model", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              colabUrl: url,
-              token,
-              path: relativePath,
-              range: `bytes=${offset}-${end}`,
-            }),
-            signal: opts?.signal,
-            cache: "no-store",
-          });
-          if (!res.ok && res.status !== 206) {
-            throw new ColabError(
-              res.status === 401 || res.status === 403 ? "unauthorized" : "http_error",
-              await parseErrorDetail(res),
-              res.status,
-            );
-          }
-          const buf = await readResponseWithProgress(
-            res,
-            20_000,
-            (loaded) => opts?.onProgress?.(Math.min(expectedBytes, offset + loaded), expectedBytes, true),
-            opts?.signal,
-          );
-          // If server ignored Range and returned the entire file (HTTP 200), validate & return it immediately.
-          if (res.status === 200 && buf.byteLength === expectedBytes) {
-            opts?.onProgress?.(expectedBytes, expectedBytes, true);
-            return validateOnnxBuffer(buf, expectedBytes);
-          }
-          if (buf.byteLength !== wantLen) {
-            throw new ColabError("http_error", `Chunk truncated (${buf.byteLength}/${wantLen} bytes)`);
-          }
-          chunkBuf = buf;
-          break;
-        } catch (e) {
-          lastErr = e;
-          if (opts?.signal?.aborted) throw e;
-          if (e instanceof ColabError && (e.code === "unauthorized" || e.status === 404)) throw e;
-        }
-      }
-
-      if (!chunkBuf) {
-        throw lastErr instanceof Error ? lastErr : new ColabError("offline", "Failed to download model chunk.");
-      }
-      assembled.set(new Uint8Array(chunkBuf), offset);
-      offset += chunkBuf.byteLength;
-      opts?.onProgress?.(offset, expectedBytes, true);
-    }
-
-    return validateOnnxBuffer(assembled.buffer, expectedBytes);
-  }
-
-  // Fallback for localhost workers or unknown file sizes: single stream with stall guard + verification.
   const encoded = encodeFilePath(relativePath);
-  const res = await fetchWithTimeout(
-    `${url}/files/models/${encoded}`,
-    { method: "GET", headers: assertAuthHeader(token), cache: "no-store" },
-    15_000,
-  );
-  if (res.status === 401 || res.status === 403) {
-    throw new ColabError("unauthorized", "Invalid Colab API token. Check Colab Compute Settings.", res.status);
+  const { downloadModelParallel } = await import("./model-cache");
+
+  const directUrl = `${url}/files/models/${encoded}`;
+  const canRelay = url.startsWith("https://") && url.includes(".trycloudflare.com");
+  const cacheKey = expectedBytes > 0 ? `owner:${relativePath}:${opts?.updatedAt ?? ""}:${expectedBytes}` : undefined;
+
+  try {
+    const { buffer } = await downloadModelParallel({
+      cacheKey,
+      bypassCache: opts?.bypassCache,
+      expectedBytes,
+      directUrl,
+      directToken: token,
+      signal: opts?.signal,
+      onProgress: (p) =>
+        opts?.onProgress?.(p.loaded, p.total, p.viaRelay, { mbps: p.mbps, fromCache: p.fromCache }),
+      fetchRelay: async (range, sig) => {
+        if (!canRelay) {
+          const headers: Record<string, string> = { ...assertAuthHeader(token) };
+          if (range) headers.Range = range;
+          return fetch(directUrl, { method: "GET", headers, cache: "no-store", signal: sig });
+        }
+        return fetch("/api/colab-model", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(
+            range
+              ? { colabUrl: url, token, path: relativePath, range }
+              : { colabUrl: url, token, path: relativePath },
+          ),
+          signal: sig,
+          cache: "no-store",
+        });
+      },
+    });
+    return buffer;
+  } catch (e) {
+    if (e instanceof ColabError) throw e;
+    const status = (e as { status?: number })?.status;
+    throw new ColabError(
+      status === 401 || status === 403 ? "unauthorized" : "http_error",
+      (e as Error).message || "Could not download best.onnx from Colab Worker.",
+      status,
+    );
   }
-  if (res.status === 404) {
-    throw new ColabError("http_error", "Trained best.onnx file was not found on Google Drive.", 404);
-  }
-  if (!res.ok) {
-    throw new ColabError("http_error", await parseErrorDetail(res), res.status);
-  }
-  const buf = await readResponseWithProgress(
-    res,
-    20_000,
-    (loaded, total) => opts?.onProgress?.(loaded, total || expectedBytes, false),
-    opts?.signal,
-  );
-  return validateOnnxBuffer(buf, expectedBytes || undefined);
 }
 
 /** Calls POST {colabUrl}/process with a JSON payload and Bearer token auth. */

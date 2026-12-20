@@ -136,16 +136,22 @@ export function TestPanel({ datasetId, doneImages }: { datasetId: string; datase
       try {
         const buf = await fetchColabModelBuffer(remote.path, {
           expectedBytes: expectedTotal,
+          updatedAt: remote.updatedAt,
           signal: controller.signal,
-          onProgress: (loaded, total, viaProxy) => {
+          onProgress: (loaded, total, viaProxy, meta) => {
             if (cancelled) return;
+            if (meta?.fromCache) {
+              setLoadingStage("Loaded cached best.onnx instantly…");
+              return;
+            }
             const denom = total || expectedTotal;
             const pct = denom > 0 ? ` · ${Math.min(100, Math.round((loaded / denom) * 100))}%` : "";
+            const speed = meta && meta.mbps >= 0.05 ? ` · ${meta.mbps.toFixed(1)} MB/s` : "";
             const via = viaProxy ? " via relay" : "";
             setLoadingStage(
               denom > 0
-                ? `Downloading best.onnx${via} (${fmtMb(loaded)} / ${fmtMb(denom)} MB${pct})…`
-                : `Downloading best.onnx${via} (${fmtMb(loaded)} MB)…`,
+                ? `Downloading best.onnx${via} (${fmtMb(loaded)} / ${fmtMb(denom)} MB${pct}${speed})…`
+                : `Downloading best.onnx${via} (${fmtMb(loaded)} MB${speed})…`,
             );
           },
         });

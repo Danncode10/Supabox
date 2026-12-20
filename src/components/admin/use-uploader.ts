@@ -35,7 +35,8 @@ export function pickImages(list: FileList | File[] | null | undefined): { ok: Fi
   return { ok, rejected: all.length - ok.length };
 }
 
-type Prepared = { blob: Blob; thumb: Blob | null; ext: string; type: string; width: number; height: number };
+export type PreparedImage = { blob: Blob; thumb: Blob | null; ext: string; type: string; width: number; height: number };
+type Prepared = PreparedImage;
 
 /** Small JPEG preview for galleries and image lists; a few KB instead of the full image. */
 export async function makeThumb(src: CanvasImageSource, w: number, h: number): Promise<Blob | null> {
@@ -64,7 +65,7 @@ async function decode(file: File): Promise<ImageBitmap> {
 }
 
 /** Every upload is stored as a JPEG of at most MAX_SIDE px to keep uploads fast and Drive tidy. */
-async function prepare(file: File): Promise<Prepared> {
+export async function prepareImageForUpload(file: File): Promise<Prepared> {
   const bmp = await decode(file);
   const scale = Math.min(1, MAX_SIDE / Math.max(bmp.width, bmp.height));
   const w = Math.round(bmp.width * scale);
@@ -118,7 +119,7 @@ export function useUploader(datasetId: string, onBatch: () => void) {
         for (let b = 0; b < files.length; b += UPLOAD_BATCH) {
           const batch = files.slice(b, b + UPLOAD_BATCH);
           batch.forEach((_, k) => patch(b + k, { state: "uploading" }));
-          const prepared = await Promise.all(batch.map((f) => prepare(f).catch((e: Error) => e)));
+          const prepared = await Promise.all(batch.map((f) => prepareImageForUpload(f).catch((e: Error) => e)));
           const okIdx = prepared.map((p, k) => (p instanceof Error ? -1 : k)).filter((k) => k >= 0);
           prepared.forEach((p, k) => {
             if (p instanceof Error) patch(b + k, { state: "error", note: `${batch[k].name}: ${p.message}` });
